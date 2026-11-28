@@ -769,20 +769,40 @@ def db_update_alert_status(alert_id: str, company_id: str, new_status: str, db_p
 
 
 def db_get_snapshot_owner(snapshot_name: str, company_id: str, db_path: Optional[Path] = None) -> bool:
-    """Confirm that `snapshot_name` belongs to an alert or thumbnail owned by `company_id`."""
+    """Confirm that `snapshot_name` belongs strictly to an alert or thumbnail owned by `company_id`."""
     clean = Path(snapshot_name).name
+    if not clean:
+        return False
     with db_lock:
         conn = get_db_connection(db_path)
-        a_hit = conn.execute(
-            "SELECT id FROM alerts WHERE company_id = ? AND snapshot_path LIKE ?",
-            (company_id, f"%{clean}%"),
-        ).fetchone()
-        p_hit = conn.execute(
-            "SELECT id FROM people_index WHERE company_id = ? AND thumbnail_path LIKE ?",
-            (company_id, f"%{clean}%"),
+        a_rows = conn.execute(
+            "SELECT snapshot_path FROM alerts WHERE company_id = ? AND snapshot_path IS NOT NULL",
+            (company_id,),
+        ).fetchall()
+        if any(Path(r[0]).name == clean for r in a_rows):
+            conn.close()
+            return True
+        p_rows = conn.execute(
+            "SELECT thumbnail_path FROM people_index WHERE company_id = ? AND thumbnail_path IS NOT NULL",
+            (company_id,),
+        ).fetchall()
+        conn.close()
+        return any(Path(r[0]).name == clean for r in p_rows)
+
+
+def db_company_owns_upload(filename: str, company_id: str, db_path: Optional[Path] = None) -> bool:
+    """Verify whether `<job_id>.<ext>` corresponds to a job belonging to `company_id`."""
+    job_id = Path(filename).stem
+    if not job_id:
+        return False
+    with db_lock:
+        conn = get_db_connection(db_path)
+        hit = conn.execute(
+            "SELECT id FROM jobs WHERE id = ? AND company_id = ? LIMIT 1",
+            (job_id, company_id),
         ).fetchone()
         conn.close()
-        return bool(a_hit or p_hit)
+        return hit is not None
 
 
 # ---------------------------------------------------------------------------

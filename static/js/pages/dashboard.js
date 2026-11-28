@@ -44,6 +44,14 @@ export async function mountDashboard(container, sharedState) {
     <div class="cw-fade-in" style="display:grid;grid-template-columns:1fr 330px;gap:20px;align-items:start;">
       <!-- LEFT MAIN TELEMETRY COLUMN -->
       <div style="display:flex;flex-direction:column;gap:18px;min-width:0;">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <a href="#demo" class="cw-btn cw-btn-primary" style="padding:7px 14px;font-size:0.8rem;">Live Camera Proof &amp; Guided Demo &rarr;</a>
+            <button id="loadDemoFootBtn" class="cw-btn cw-btn-ghost" style="padding:7px 14px;font-size:0.8rem;">Load Demo Footage</button>
+          </div>
+          <span style="font-size:0.78rem;color:var(--text-muted);">Supports dual simultaneous WebSockets + Range replay</span>
+        </div>
+
         <!-- Two Live Camera Panels -->
         ${cameras.length === 0 ? `
           <div class="cw-card" style="padding:32px;text-align:center;">
@@ -118,18 +126,23 @@ export async function mountDashboard(container, sharedState) {
     </div>
   `;
 
-  // Handle seed demo cameras button if 0 cameras exist
+  // Handle seed demo cameras button & top Load Demo Footage shortcut
+  document.getElementById('loadDemoFootBtn')?.addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    try {
+      await apiFetch('/api/demo/load', { method: 'POST' });
+      showToast('Stage 2 demo cameras (Main Gate & Main Hall) ready!');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    } catch (err) {
+      showToast('Load demo failed', err.message, 'critical');
+      e.target.disabled = false;
+    }
+  });
+
   document.getElementById('seedPairBtn')?.addEventListener('click', async (e) => {
     e.target.disabled = true;
     try {
-      await apiFetch('/api/cameras', {
-        method: 'POST',
-        body: JSON.stringify({ name: 'Main Gate', role: 'gate', source_type: 'simulated', source_ref: 'test.mp4', capacity: 50 }),
-      });
-      await apiFetch('/api/cameras', {
-        method: 'POST',
-        body: JSON.stringify({ name: 'Main Hall', role: 'hall', source_type: 'simulated', source_ref: 'test.mp4', capacity: 30 }),
-      });
+      await apiFetch('/api/demo/load', { method: 'POST' });
       showToast('Simulated Gate & Hall cameras created!');
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     } catch (err) {
@@ -209,7 +222,7 @@ export async function mountDashboard(container, sharedState) {
           errEl.style.display = 'flex';
         }
       },
-      onTelemetry: (tel) => {
+      onTelemetry: (tel, meta = {}) => {
         let srcW = 640;
         let srcH = 360;
         if (tel.frame_b64 && simImg) {
@@ -227,7 +240,7 @@ export async function mountDashboard(container, sharedState) {
           sourceH: srcH,
           countingLine: camObj.counting_line,
         });
-        updateSlotBadges(slotKey, tel);
+        updateSlotBadges(slotKey, tel, meta.latencyMs);
       },
     });
     ws.connect();
@@ -339,14 +352,17 @@ function renderCameraCardHtml(slotKey, cam, allCameras, devices) {
   `;
 }
 
-function updateSlotBadges(slotKey, tel) {
+function updateSlotBadges(slotKey, tel, latencyMs = null) {
   const row = document.getElementById(`slot${slotKey}MetricsRow`);
   if (!row) return;
+  const latTxt = latencyMs !== null && latencyMs !== undefined ? ` · ${latencyMs}ms` : '';
+  const perfBadge = `<span class="cw-badge badge-neutral">${tel.fps ?? '--'} fps${latTxt}</span>`;
   if (tel.role === 'gate' && tel.gate) {
     row.innerHTML = `
       <span class="cw-badge badge-neutral">IN ${tel.gate.in}</span>
       <span class="cw-badge badge-neutral">OUT ${tel.gate.out}</span>
       <span class="cw-badge badge-warn">INSIDE ${tel.gate.inside}</span>
+      ${perfBadge}
     `;
   } else {
     const riskCls = tel.risk_level === 'CRITICAL' ? 'badge-crit' : tel.risk_level === 'HIGH' || tel.risk_level === 'MEDIUM' ? 'badge-warn' : 'badge-ok';
@@ -356,6 +372,7 @@ function updateSlotBadges(slotKey, tel) {
       <span class="cw-badge badge-neutral">${tel.count} / ${tel.capacity} people</span>
       <span class="cw-badge ${riskCls}">Risk: ${tel.risk_level}</span>
       <span class="cw-badge ${flowCls}">Flow: ${flowLabel}</span>
+      ${perfBadge}
     `;
   }
 }

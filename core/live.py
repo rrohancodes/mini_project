@@ -42,8 +42,9 @@ import numpy as np
 from fastapi import WebSocket
 
 from core.analytics import get_analytics_summary
-from core.config import BASE_DIR, LEGACY_UPLOADS_DIR, SNAPSHOTS_DIR, UPLOADS_DIR
+from core.config import BASE_DIR, DEMO_VIDEOS_DIR, LEGACY_UPLOADS_DIR, SNAPSHOTS_DIR, UPLOADS_DIR, resolve_demo_video_path
 from core.db import (
+    db_company_owns_upload,
     db_create_alert,
     db_get_camera,
     db_insert_occupancy_sample,
@@ -78,18 +79,44 @@ def _map_alert_type(alert_name: str) -> str:
     return "high_density"
 
 
-def resolve_simulated_video(source_ref: str) -> Optional[Path]:
-    """Find a video file referenced by a simulated camera (`test.mp4` or uploaded file)."""
-    ref = (source_ref or "test.mp4").strip()
-    candidates = [
-        Path(ref) if os.path.isabs(ref) else (BASE_DIR / ref),
-        UPLOADS_DIR / Path(ref).name,
-        LEGACY_UPLOADS_DIR / Path(ref).name,
-        BASE_DIR / "test.mp4",
-    ]
-    for c in candidates:
-        if c.exists() and c.is_file():
-            return c
+def resolve_simulated_video(source_ref: str, company_id: Optional[str] = None) -> Optional[Path]:
+    """Safely resolve a simulated camera's video path scoped by tenant & approved demo clips.
+
+    Prevents cross-tenant reads from `UPLOADS_DIR` or arbitrary filesystem traversal:
+      - `demo_videos/gate.mp4` / `gate.mp4` / `demo:gate` -> `DEMO_VIDEOS_DIR/gate.mp4` (or `test.mp4` fallback)
+      - `demo_videos/hall.mp4` / `hall.mp4` / `demo:hall` -> `DEMO_VIDEOS_DIR/hall.mp4` (or `test.mp4` fallback)
+      - `test.mp4` (or empty) -> bundled `test.mp4`
+      - `<job_id>.mp4` -> ONLY if `company_id` owns that `job_id` in SQLite `jobs`
+    """
+    raw = (source_ref or "test.mp4").strip()
+    norm = raw.replace("\\", "/").lower()
+
+    if norm in ("demo:gate", "demo_videos/gate.mp4", "gate.mp4") or norm.endswith("/demo_videos/gate.mp4"):
+        p, _ = resolve_demo_video_path("gate")
+        return p if p.exists() else None
+    if norm in ("demo:hall", "demo_videos/hall.mp4", "hall.mp4") or norm.endswith("/demo_videos/hall.mp4"):
+        p, _ = resolve_demo_video_path("hall")
+        return p if p.exists() else None
+    if norm in ("", "test.mp4") or Path(raw).resolve() == (BASE_DIR / "test.mp4").resolve():
+        p = BASE_DIR / "test.mp4"
+        return p if p.exists() else None
+
+    fname = Path(raw).name
+    # Allow explicit file inside configured DEMO_VIDEOS_DIR
+    demo_candidate = (DEMO_VIDEOS_DIR / fname).resolve()
+    try:
+        if demo_candidate.is_relative_to(DEMO_VIDEOS_DIR.resolve()) and demo_candidate.exists() and demo_candidate.is_file():
+            return demo_candidate
+    except Exception:
+        pass
+
+    # Tenant-owned uploads/outputs ONLY
+    if company_id and db_company_owns_upload(fname, company_id):
+        for folder in (UPLOADS_DIR, LEGACY_UPLOADS_DIR):
+            cand = (folder / fname).resolve()
+            if cand.exists() and cand.is_file():
+                return cand
+
     return None
 
 

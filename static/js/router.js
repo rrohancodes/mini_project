@@ -11,6 +11,7 @@ import { mountUpload } from './pages/upload.js';
 import { mountSearch } from './pages/search.js';
 import { mountAlerts } from './pages/alerts.js';
 import { mountAnalytics } from './pages/analytics.js';
+import { mountDemo } from './pages/demo.js';
 import { mountSettings } from './pages/settings.js';
 
 if (!requireAuthOrRedirect()) {
@@ -19,12 +20,24 @@ if (!requireAuthOrRedirect()) {
 
 const ROUTES = {
   dashboard: mountDashboard,
+  demo: mountDemo,
   cameras: mountCameras,
   upload: mountUpload,
   search: mountSearch,
   alerts: mountAlerts,
   analytics: mountAnalytics,
   settings: mountSettings,
+};
+
+const ROUTE_TITLES = {
+  dashboard: 'Live Dashboard — CrowdWatch',
+  demo: 'Guided Two-Stage Demo — CrowdWatch',
+  cameras: 'Cameras & Gate Lines — CrowdWatch',
+  upload: 'Uploaded Videos — CrowdWatch',
+  search: 'Person Search — CrowdWatch',
+  alerts: 'Alerts Feed — CrowdWatch',
+  analytics: 'Analytics & CSV — CrowdWatch',
+  settings: 'Settings — CrowdWatch',
 };
 
 const pageContainer = document.getElementById('pageContainer');
@@ -119,6 +132,7 @@ const alertsClient = new AlertsWSClient({
 async function renderRoute() {
   const rawHash = (window.location.hash || '#dashboard').replace(/^#/, '');
   const routeName = ROUTES[rawHash] ? rawHash : 'dashboard';
+  document.title = ROUTE_TITLES[routeName] || 'CrowdWatch Workspace';
 
   document.querySelectorAll('.nav-rail-btn[data-page]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.page === routeName);

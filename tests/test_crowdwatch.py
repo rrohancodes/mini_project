@@ -251,6 +251,14 @@ class TestLiveWebSocketAndTenancyE2E(unittest.TestCase):
                     self.assertEqual(len(payload["density_grid"][0]), 32)
                     self.assertNotIn("frame_b64", payload)  # Webcam mode never echoes annotated frames back!
 
+                # Favicon & Two-Stage Demo Mode checks
+                self.assertEqual((await client.get("/static/favicon.svg")).status_code, 200)
+                self.assertEqual((await client.get("/favicon.ico")).status_code, 200)
+                dl = await client.post("/api/demo/load", headers={"Authorization": f"Bearer {ta}"})
+                self.assertEqual(dl.status_code, 200)
+                vr = await client.get("/api/demo/video/gate", headers={"Authorization": f"Bearer {ta}", "Range": "bytes=0-511"})
+                self.assertEqual(vr.status_code, 206)
+
         try:
             asyncio.run(_verify())
         finally:

@@ -102,6 +102,7 @@ class _PersonFallState:
     last_keypoints: Optional[Dict[str, Tuple[float, float]]] = None
     last_skeleton_norm: Optional[List[Tuple[float, float]]] = None
     alert_active: bool = False
+    upright_streak: int = 0
     last_seen_frame: int = 0
 
 
@@ -260,6 +261,7 @@ class FallDetector:
                 keypoints_out.append({"track_id": tid, "points": st.last_skeleton_norm, "angle": sig["torso_angle_deg"]})
 
             if sig["is_lying"]:
+                st.upright_streak = 0
                 if st.lying_since_s is None:
                     st.lying_since_s = timestamp_s
                 if (timestamp_s - st.lying_since_s) >= effective_sustain:
@@ -278,17 +280,20 @@ class FallDetector:
                             "aspect_ratio": sig["aspect_ratio"],
                         })
             else:
-                if st.alert_active:
-                    triggered_events.append({
-                        "time_s": round(timestamp_s, 2),
-                        "alert": f"Person upright again (Track ID:{tid})",
-                        "alert_type": "fall",
-                        "state": "END",
-                        "severity": "info",
-                        "track_id": tid,
-                    })
-                st.lying_since_s = None
-                st.alert_active = False
+                st.upright_streak += 1
+                clear_upright = (bw / bh < 0.75) and (sig["torso_angle_deg"] is None or sig["torso_angle_deg"] < 30.0)
+                if clear_upright or st.upright_streak >= 3:
+                    if st.alert_active:
+                        triggered_events.append({
+                            "time_s": round(timestamp_s, 2),
+                            "alert": f"Person upright again (Track ID:{tid})",
+                            "alert_type": "fall",
+                            "state": "END",
+                            "severity": "info",
+                            "track_id": tid,
+                        })
+                    st.lying_since_s = None
+                    st.alert_active = False
 
         # Prune vanished tracks
         stale = [tid for tid, st in self._tracks.items() if frame_no - st.last_seen_frame > 120]

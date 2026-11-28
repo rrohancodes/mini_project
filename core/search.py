@@ -446,7 +446,11 @@ def search_people_by_description(
             "bbox": row["bbox"],
             "match_score": score,
             "thumbnail_url": f"/api/snapshots/thumb/{Path(row['thumbnail_path']).name}",
-            "video_url": f"/api/jobs/{row['job_id']}/video" if row.get("job_id") else None,
+            "video_url": (
+                f"/api/jobs/{row['job_id']}/video"
+                if row.get("job_id")
+                else (f"/api/cameras/{row['camera_id']}/video" if row.get("camera_id") else None)
+            ),
         })
 
     deduped = dedupe_search_hits(scored, window_s=5.0)[: max(1, int(top_k))]

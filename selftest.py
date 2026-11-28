@@ -670,10 +670,18 @@ async def _run_ws_alerts_analytics_frontend_checks(
             if 'name="theme-color"' not in r.text:
                 issues.append(f"{pg}:missing theme-color")
 
-    for icon_route in ("/static/favicon.svg", "/favicon.ico"):
+    for icon_route in ("/static/favicon.svg", "/static/favicon-32.png", "/favicon.ico"):
         ir = await client.get(icon_route)
         if ir.status_code != 200:
             issues.append(f"{icon_route}->HTTP {ir.status_code}")
+
+    # Verify Stage 2 Demo endpoints (load + Range streaming)
+    dl = await client.post("/api/demo/load", headers={"Authorization": f"Bearer {tok_a}"})
+    if dl.status_code != 200:
+        issues.append(f"/api/demo/load->HTTP {dl.status_code}")
+    dv = await client.get("/api/demo/video/gate", headers={"Authorization": f"Bearer {tok_a}", "Range": "bytes=0-511"})
+    if dv.status_code != 206:
+        issues.append(f"/api/demo/video/gate Range->HTTP {dv.status_code}")
 
     # Static check: resolve all ES imports in static/js and verify all `/api/...` URLs exist in app routes
     import server as srv_mod

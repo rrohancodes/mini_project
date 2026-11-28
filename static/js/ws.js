@@ -34,6 +34,8 @@ export class CameraWSClient {
     this.ws = null;
     this.closedIntentionally = false;
     this.inFlight = false;
+    this.lastSendMs = 0; // timestamp of most recent pushed JPEG frame for RTT measurement
+    this.lastLatencyMs = null;
   }
 
   connect() {
@@ -54,13 +56,17 @@ export class CameraWSClient {
 
     ws.onmessage = (evt) => {
       this.inFlight = false;
+      const nowMs = performance.now();
+      if (this.lastSendMs > 0) {
+        this.lastLatencyMs = Math.round(nowMs - this.lastSendMs);
+      }
       try {
         const payload = JSON.parse(evt.data);
         if (payload.type === 'error') {
           this.onStatus('error', payload.detail || 'Camera stream error');
           return;
         }
-        if (this.onTelemetry) this.onTelemetry(payload);
+        if (this.onTelemetry) this.onTelemetry(payload, { latencyMs: this.lastLatencyMs });
       } catch (err) {
         console.warn('Invalid telemetry JSON:', err);
       }
@@ -86,6 +92,7 @@ export class CameraWSClient {
   sendFrameBlob(blob) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     if (this.ws.bufferedAmount > 250000) return false; // drop client-side if tunnel congested
+    this.lastSendMs = performance.now();
     this.ws.send(blob);
     this.inFlight = true;
     return true;

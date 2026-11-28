@@ -3,7 +3,12 @@
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <meta name="theme-color" content="#1A1B1B"/>
   <title>CrowdWatch — Neural Topology Mapping &amp; Crowd Safety Platform</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg"/>
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png"/>
+  <link rel="alternate icon" href="/favicon.ico"/>
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png"/>
   <link rel="preconnect" href="https://fonts.googleapis.com"/>
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet"/>
@@ -117,6 +122,7 @@
 
       <!-- Category Chips -->
       <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-bottom:16px;">
+        <button class="cw-pill" data-route="#demo">Live Camera Proof</button>
         <button class="cw-pill" data-route="#cameras">Gate Counting</button>
         <button class="cw-pill" data-route="#dashboard">Hall Density</button>
         <button class="cw-pill" data-route="#alerts">Fall Detection</button>
@@ -153,6 +159,7 @@
         </p>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           <a href="/login" class="cw-btn cw-btn-primary">Open Live Workspace</a>
+          <a href="/app#demo" class="cw-btn cw-btn-ghost">Live Camera Proof / Guided Demo</a>
           <a href="/app#upload" class="cw-btn cw-btn-ghost">Analyze Uploaded Clip</a>
         </div>
       </div>

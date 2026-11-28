@@ -156,7 +156,7 @@ def draw_alerts(frame: np.ndarray, active: List[str], k: float, blink: bool) -> 
 
 
 def draw_capacity_breach(frame: np.ndarray, count: int, capacity: int, k: float) -> None:
-    if capacity <= 0 or count <= capacity:
+    if capacity <= 0 or count < capacity:
         return
     h, w = frame.shape[:2]
     t = max(int(k), 1)
@@ -341,9 +341,9 @@ def mock_detect_people(
             bw = max(int(bh * 0.38), 22)
             x1 = max(0, min(cx - bw // 2, w - bw))
             y1 = max(0, min(cy - bh // 2, h - bh))
-            # Make track 0 simulate a brief horizontal posture drop every ~160 frames in hall mock
-            if i == 0 and (frame_no % 220) in range(95, 130):
-                dets.append([x1, cy + bh * 0.1, min(x1 + bh, w - 2), min(cy + bh * 0.42, h - 2), 0.84])
+            # Make track 0 simulate a sustained ~2.8s horizontal fall posture in hall mock
+            if i == 0 and (frame_no % 220) in range(65, 145):
+                dets.append([x1, cy + bh * 0.14, min(x1 + bh, w - 2), min(cy + bh * 0.46, h - 2), 0.84])
             else:
                 dets.append([x1, y1, x1 + bw, y1 + bh, 0.86])
 
@@ -622,7 +622,7 @@ class CrowdAnalyzer:
 
         # 7. Alert State Machine Evaluation
         current_count = len(people)
-        over_capacity = self.capacity > 0 and current_count > self.capacity
+        over_capacity = self.capacity > 0 and current_count >= self.capacity
         warn_capacity = self.capacity > 0 and (current_count >= math.ceil(0.8 * self.capacity)) and not over_capacity
 
         if over_capacity:
@@ -759,7 +759,7 @@ class CrowdAnalyzer:
     def get_summary(self) -> Dict[str, Any]:
         """Return end-of-video aggregated metrics compatible with Phase 2/3 summary schema."""
         overall_med_speed = float(round(statistics.median(self.all_median_speeds), 2)) if self.all_median_speeds else None
-        final_risk = "CRITICAL" if (self.capacity > 0 and self.max_people_count > self.capacity) else str(self.highest_risk_name)
+        final_risk = "CRITICAL" if (self.capacity > 0 and self.max_people_count >= self.capacity) else str(self.highest_risk_name)
         summary: Dict[str, Any] = {
             "max_people": int(self.max_people_count),
             "peak_density": float(round(self.max_peak_s, 2)),
@@ -783,6 +783,9 @@ class CrowdAnalyzer:
         progress_file: Optional[str] = None,
         summary_file: Optional[str] = None,
         no_show: bool = True,
+        draw_video: bool = True,
+        include_grid: bool = False,
+        on_frame: Optional[Callable[[np.ndarray, Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """Run full video pipeline over a file/camera source and export artifacts."""
         src: Any = int(source) if str(source).isdigit() else str(source)
@@ -796,7 +799,7 @@ class CrowdAnalyzer:
         self.persist = max(self.alert_secs * self.src_fps, 1.0)
         self.alerts = {name: Alert(name, self.persist) for name in self.alerts}
 
-        writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"), self.src_fps, (w, h))
+        writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"), self.src_fps, (w, h)) if draw_video and out_path else None
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
 
         try:
@@ -804,7 +807,9 @@ class CrowdAnalyzer:
                 ok, frame = cap.read()
                 if not ok:
                     break
-                res = self.process_frame(frame, draw=True, include_grid=False)
+                res = self.process_frame(frame, draw=draw_video, include_grid=include_grid)
+                if on_frame is not None:
+                    on_frame(frame, res)
                 out_frame = res["annotated_frame"]
 
                 if progress_file and (self.frame_no % 10 == 0 or self.frame_no == 1):
@@ -814,14 +819,16 @@ class CrowdAnalyzer:
                     except Exception:
                         pass
 
-                writer.write(out_frame)
-                if not no_show:
+                if writer is not None and out_frame is not None:
+                    writer.write(out_frame)
+                if not no_show and out_frame is not None:
                     cv2.imshow("CrowdWatch Density", out_frame)
                     if cv2.waitKey(1) & 0xFF == ord("q"):
                         break
         finally:
             cap.release()
-            writer.release()
+            if writer is not None:
+                writer.release()
             if not no_show:
                 cv2.destroyAllWindows()
 

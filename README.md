@@ -1,8 +1,8 @@
 # CrowdWatch — Neural Topology Mapping for Crowd Surge & Compression Mitigation
 
-**CrowdWatch** is a real-time multi-tenant crowd safety, gate-counting, fall-detection, and appearance-based person search platform built for **Google Colab (free-tier T4 GPU + Google Drive persistence)** and exposed securely over HTTPS via **Cloudflare Quick Tunnels**, with **zero Node/npm build steps** (vanilla ES modules + Chart.js).
+**CrowdWatch** is a multi-tenant real-time crowd safety, gate-counting, fall-detection, and appearance-based person search platform built for **Google Colab (free-tier T4 GPU + Google Drive persistence)** and exposed securely over HTTPS via **Cloudflare Quick Tunnels**, with **zero Node/npm build steps** (vanilla ES modules + Chart.js).
 
-All existing batch video analysis capabilities (YOLOv8 + ByteTrack density heatmaps, body-height-normalized speed `bh/s`, SHA-256 caching, HTTP 206 Range streaming, CSV export, and `--mock` CPU demo mode) remain preserved alongside multi-camera live WebSocket telemetry.
+All existing batch video analysis capabilities (YOLOv8 + ByteTrack density heatmaps, body-height-normalized speed `bh/s`, SHA-256 caching, HTTP `206` Range streaming, CSV export, and `--mock` CPU demo mode) run through one unified in-process `CrowdAnalyzer` engine alongside live multi-camera WebSocket telemetry and a Two-Stage Presenter Demo.
 
 ---
 
@@ -11,13 +11,14 @@ All existing batch video analysis capabilities (YOLOv8 + ByteTrack density heatm
 ```mermaid
 flowchart LR
     subgraph Browser["Browser UI (HTTPS over Cloudflare Tunnel, Zero Build Step)"]
-        WC["getUserMedia Webcam<br/>(~640px JPEG @ 6-10 fps)"]
+        WC["getUserMedia Webcam<br/>(~640px JPEG @ 8 fps)"]
         CV["Full-FPS &lt;video&gt; +<br/>Transparent &lt;canvas&gt; Overlay"]
-        UI["CrowdWatch SPA<br/>Dashboard · Cameras · Upload<br/>Search · Alerts · Analytics · Settings"]
+        UI["CrowdWatch SPA<br/>Dashboard · #demo · Cameras · Upload<br/>Search · Alerts · Analytics · Settings"]
     end
 
     subgraph Server["FastAPI Backend (server.py)"]
         API["REST API (/api/*)<br/>JWT Auth + company_id Isolation"]
+        DEMO["Stage 2 Demo Replay<br/>Range 206 Video + Synced JSON"]
         WSC["WS /ws/camera/{id}<br/>Latest-Frame-Only Drop Slot"]
         WSA["WS /ws/alerts<br/>Per-Company Alert + KPI Push"]
         JOB["Single FIFO Worker<br/>Upload / Sample Batch Analysis"]
@@ -31,14 +32,15 @@ flowchart LR
         CLIP["PersonIndexer<br/>Lazy OpenCLIP ViT-B-32 Embeddings"]
     end
 
-    subgraph Store["DATA_DIR (Google Drive /content/drive/MyDrive/crowd_data or ./data)"]
+    subgraph Store["DATA_DIR (/content/drive/MyDrive/crowd_data or ./data)"]
         DB["crowd.db (SQLite)<br/>Multi-Tenant Tables"]
         FAISS["faiss/ (IndexFlatIP + .npy fallback)"]
-        FILES["uploads/ · outputs/ · snapshots/ · thumbnails/"]
+        FILES["uploads/ · outputs/ · snapshots/ · thumbnails/ · demo_cache/"]
     end
 
     WC -->|JPEG Binary / Base64| WSC
     WSC -->|Compact JSON Telemetry| CV
+    DEMO -->|Range 206 MP4 + Overlay Keyframes| CV
     WSA -->|Real-Time Alerts & KPIs| UI
     UI --> API
     WSC --> Engine
@@ -48,83 +50,71 @@ flowchart LR
     API --> Store
 ```
 
-### Core Design Principles
-1. **Single In-Process Engine (`CrowdAnalyzer`)**: Live WebSocket cameras, server-simulated cameras, batch uploads (`server.py`), and CLI runs (`crowd_density.py`) all execute the exact same `CrowdAnalyzer` pipeline with isolated per-camera state.
-2. **Bounded Latency on Colab T4**: Browsers stream downscaled JPEG frames (~640px wide, 6–10 fps) over WebSockets. Each `CameraSession` keeps only a single **latest-frame slot**, dropping superseded frames when GPU inference falls behind, while the browser plays its local `<video>` at full frame rate and paints overlays onto a transparent `<canvas>`.
-3. **One Shared GPU Model**: `SharedYOLODetector` loads YOLO weights once behind a thread lock (`_infer_lock`), while each camera owns an isolated `MultiObjectTracker` so track IDs never collide across cameras. CUDA OOM automatically halves `imgsz` on retry instead of crashing.
-4. **Session-Restart Recovery on Colab**: `DATA_DIR` auto-resolves in order: `DATA_DIR` / `CROWD_DATA_DIR` env -> `/content/drive/MyDrive/crowd_data` (when Google Drive is mounted) -> `./data`. The SQLite database, `.jwt_secret`, FAISS vector index, snapshots, thumbnails, uploads, and transcoded H.264 outputs all persist in `DATA_DIR`.
+### Core Engineering Guarantees
+1. **Single In-Process Engine (`CrowdAnalyzer`)**: Live WebSocket cameras, simulated cameras, batch video uploads (`_execute_video_job` in both real & `--mock` modes), `prepare_demo.py`, and CLI runs (`crowd_density.py`) all execute `CrowdAnalyzer` with zero duplicated analytics logic.
+2. **Bounded Latency on Colab T4**: Webcams push downscaled JPEG frames (~640px wide, ~8 fps) over WebSockets. `CameraSession` stores only one **latest-frame slot** per camera, dropping older queued frames whenever GPU inference lags, while the browser plays its local `<video>` smoothly and renders overlays onto `<canvas>`.
+3. **One Shared GPU Model**: `SharedYOLODetector` guards a single YOLO model instance behind `_infer_lock` across 2+ concurrent cameras, automatically retrying at half `imgsz` if CUDA OOM occurs, while each camera keeps an isolated `MultiObjectTracker`.
+4. **Stage 2 Pre-Analyzed Range Replay**: `prepare_demo.py` caches overlay keyframes (`DATA_DIR/demo_cache/*_replay.json`), timestamped snapshots, alerts, and OpenCLIP embeddings so `#demo` replays recorded gate/hall demos over HTTP `206` Range requests aligned cleanly with `video.currentTime`.
+5. **Strict Multi-Tenant Isolation**: Every table includes `company_id`, JWT tokens bind users to `company_id`, SHA-256 upload caches include tenant + thresholds in cache keys, and simulated camera video paths (`resolve_simulated_video`) cannot access another tenant's uploads.
 
 ---
 
-## Repository Structure
+## Repository Structure & Front-End Architecture
 
 ```text
 .
 ├── crowd_density.py          # Reusable CrowdAnalyzer, SharedYOLODetector & CLI entrypoint
-├── server.py                 # FastAPI backend, REST routes, WebSockets, FIFO batch worker
-├── seed_demo.py              # Migrates DB & seeds demo company + Main Gate / Main Hall cameras
-├── benchmark.py              # Stage-by-stage latency & FPS profiler (YOLO/Track/Gate/Fall/CLIP)
-├── test_api.py               # Authenticated end-to-end REST smoke test script
-├── colab_run.ipynb           # Clean top-to-bottom Google Colab + Cloudflare tunnel notebook
+├── server.py                 # FastAPI backend, REST routes, WebSockets, FIFO worker, Demo & Favicon routes
+├── prepare_demo.py           # Pre-analyzes demo_videos/{gate,hall}.mp4 into cached JSON + alerts + CLIP index
+├── seed_demo.py              # Seeds Demo Venue (`demo@crowdwatch.ai` / `demo123`) & Stage 2 cameras
+├── selftest.py               # 12-check automated headless verification harness (`--mock` or GPU)
+├── benchmark.py              # Stage-by-stage latency & FPS profiler
+├── test_api.py               # Authenticated REST/Range/Cache integration smoke test
+├── colab_run.ipynb           # Top-to-bottom Colab T4 GPU + Drive + selftest + Cloudflared notebook
 ├── requirements.txt          # Single-pip dependency specification for Colab & CPU hosts
+├── demo_videos/              # Stage 2 gate.mp4 & hall.mp4 (+ README.md & optional ground_truth.json)
 ├── core/
-│   ├── __init__.py
-│   ├── config.py             # DATA_DIR resolution, persistent JWT secret, directory setup
+│   ├── config.py             # DATA_DIR & DEMO_VIDEOS_DIR resolution, persistent JWT secret
 │   ├── auth.py               # HS256 JWT helpers, bcrypt password hashing, LoginThrottle
 │   ├── db.py                 # Multi-tenant SQLite schema, idempotent migrations, scoped queries
 │   ├── tracker.py            # Per-camera two-stage ByteTrack-style MultiObjectTracker
-│   ├── gate.py               # Virtual counting line + hysteresis + ID-switch proximity bridging
+│   ├── gate.py               # Virtual counting line + hysteresis + 12-frame ID-switch rescue
 │   ├── fall.py               # Throttled MediaPipe Pose fall detector + bounding-box heuristic fallback
 │   ├── search.py             # Lazy OpenCLIP ViT-B-32 embedder + FAISS IndexFlatIP / .npy store
 │   ├── analytics.py          # Occupancy series, hourly traffic, gate-vs-hall mismatch, CSV export
 │   └── live.py               # CameraSession latest-frame slot, AlertPushHub, offline watchdog
 ├── static/
-│   ├── index.html            # CrowdWatch landing & interactive search preview page
-│   ├── login.html            # Sign in / Register page (includes 1-click Demo Workspace button)
-│   ├── app.html              # Authenticated CrowdWatch SPA shell
-│   ├── css/theme.css         # Dark #1A1B1B / #232525 / #F26B1D CrowdWatch design system
+│   ├── favicon.svg / .ico / -32.png / apple-touch-icon.png
+│   ├── index.html            # Hero "What will you monitor?", Live Camera Proof CTA, feature & preview strip
+│   ├── login.html            # Workspace sign-in / registration + Demo Venue button
+│   ├── app.html              # Authenticated CrowdWatch shell with slim dark icon rail
+│   ├── css/theme.css         # #1A1B1B / #232525 / #F26B1D CrowdWatch design system
 │   └── js/
-│       ├── auth.js           # Token storage, session validation, sign-out
-│       ├── api.js            # Authenticated fetch helpers & JSON/multipart wrappers
-│       ├── ws.js             # Reconnecting WS /ws/alerts hub + camera WS helpers
-│       ├── camera.js         # Browser getUserMedia capture & JPEG frame pacer
-│       ├── overlay.js        # Transparent <canvas> renderer (boxes, IDs, heatmap grid, line, pose)
-│       ├── router.js         # Hash router + global search bar + notification bell drawer
-│       └── pages/
-│           ├── dashboard.js  # Dual camera feeds, KPIs, Assistant & Alerts panel, occupancy chart
-│           ├── cameras.js    # Camera CRUD, interactive counting line editor, Role & source config
-│           ├── upload.js     # Video upload, sample demo, live job progress, synced H.264 playback
-│           ├── search.js     # Appearance search + jump-to-timestamp video highlight / snapshot modal
-│           ├── alerts.js     # Filterable alerts queue (Acknowledge / Resolve) + snapshot preview
-│           ├── analytics.js  # Gate vs Hall mismatch, occupancy/traffic Chart.js visualizations, CSV
-│           └── settings.js   # Default venue thresholds, user profile & password/workspace config
-├── tests/
-│   └── test_crowdwatch.py    # Unit & E2E tests (Tracker, Gate, Fall, Search, Tenancy, WS E2E)
-├── run.bat / run.sh          # Convenience local launch wrappers
-└── test.mp4                  # Bundled sample crowd footage
+│       ├── auth.js           # Token & company metadata persistence
+│       ├── api.js            # Authenticated fetch wrappers, `?token=` media signer, critical audio toast
+│       ├── ws.js             # CameraWSClient (with RTT latency ms measurement) & AlertsWSClient
+│       ├── camera.js         # Browser device enumeration & ~640px JPEG getUserMedia streamer
+│       ├── overlay.js        # Object-contain aligned `<canvas>` renderer (boxes, grid, line, skeleton)
+│       ├── router.js         # Hash SPA router, dynamic per-page titles, notification dot, global search
+│       └── pages/            # dashboard.js, demo.js, cameras.js, upload.js, search.js, alerts.js, analytics.js, settings.js
+└── tests/
+    └── test_crowdwatch.py    # Unit & E2E tests (Gate, Fall, Search, Tenancy, Schema Migration, WS E2E)
 ```
 
 ---
 
 ## Multi-Tenant Database Schema (`crowd.db`)
 
-Every operational table carries `company_id`, and every HTTP route, WebSocket handler, search query, snapshot fetch, and SHA-256 cache lookup filters strictly by the authenticated user's `company_id`.
-
 | Table | Purpose | Key Columns & Scoping |
 | :--- | :--- | :--- |
 | `companies` | Tenant workspaces & default thresholds | `id`, `name`, `slug`, `default_capacity`, `default_density_alert`, `default_conf`, `default_fall_sensitivity` |
 | `users` | Authenticated operator accounts | `id`, `company_id`, `email`, `full_name`, `password_hash`, `role` |
-| `cameras` | Gate & Hall camera definitions + live runtime | `id`, `company_id`, `name`, `role` (`gate`/`hall`), `source_type` (`webcam`/`simulated`), `source_ref`, `counting_line_json`, `capacity`, `density_alert`, `conf`, `fall_sensitivity`, `status`, `last_frame_at`, `latest_metrics_json` |
-| `jobs` | Uploaded / sample video processing jobs & SHA-256 cache | `id`, `company_id`, `filename`, `sha256`, `status`, `max_people`, `peak_density`, `median_speed`, `risk_level`, `role`, `gate_in`, `gate_out`, `total_ids`, thresholds |
-| `alert_events` | Detailed per-job timeline alert transitions (CSV audit trail) | `id`, `job_id`, `company_id`, `time_s`, `alert`, `state`, `peak_density`, `hotspot_people`, `median_speed_bh` |
-| `alerts` | Unified live & batch alerts with workflow & snapshots | `id`, `company_id`, `camera_id`, `job_id`, `source_name`, `alert_type` (`fall`, `capacity_warning`, `over_capacity`, `high_density`, `crowd_stalled`, `running`, `camera_offline`), `severity`, `status` (`new`/`ack`/`resolved`), `snapshot_path` |
-| `occupancy_samples` | Periodic telemetry & gate counter samples for analytics | `id`, `company_id`, `camera_id`, `job_id`, `timestamp`, `headcount`, `peak_density`, `median_speed`, `gate_in`, `gate_out`, `gate_inside` |
+| `cameras` | Gate & Hall camera definitions + runtime metrics | `id`, `company_id`, `name`, `role`, `source_type`, `source_ref`, `counting_line_json`, `capacity`, `conf`, `fall_sensitivity`, `status`, `last_frame_at`, `latest_metrics_json` |
+| `jobs` | Uploaded / sample video processing jobs & cache | `id`, `company_id`, `filename`, `sha256`, `status`, `max_people`, `peak_density`, `median_speed`, `risk_level`, `role`, `gate_in`, `gate_out`, `total_ids` |
+| `alert_events` | Detailed per-job timeline transitions | `id`, `job_id`, `company_id`, `time_s`, `alert`, `state`, `peak_density`, `hotspot_people`, `median_speed_bh` |
+| `alerts` | Unified alerts across live & batch sources | `id`, `company_id`, `camera_id`, `job_id`, `source_name`, `alert_type`, `severity`, `status` (`new`/`ack`/`resolved`), `snapshot_path` |
+| `occupancy_samples` | Periodic telemetry & gate counter history | `id`, `company_id`, `camera_id`, `job_id`, `timestamp`, `headcount`, `peak_density`, `median_speed`, `gate_in`, `gate_out`, `gate_inside` |
 | `people_index` | Metadata rows aligned with FAISS `vector_id`s | `id`, `vector_id`, `company_id`, `source_type`, `camera_id`, `job_id`, `source_name`, `track_id`, `timestamp_s`, `wall_time`, `bbox_json`, `thumbnail_path`, `mock_tags` |
-
-### Non-Destructive Schema Migration
-On startup, `init_db()` safely upgrades pre-existing single-tenant `crowd.db` files (`ALTER TABLE ... ADD COLUMN`) without dropping rows:
-- All legacy `jobs` and `alert_events` rows are preserved and backfilled under `company_id = 'demo'` (`CrowdWatch Demo Venue`).
-- A default demo operator account is seeded (`demo@crowdwatch.ai` / `demo123`) alongside two simulated cameras (**Main Gate** and **Main Hall**) when `seed_demo.py` is run.
 
 ---
 
@@ -134,37 +124,25 @@ On startup, `init_db()` safely upgrades pre-existing single-tenant `crowd.db` fi
 
 | Method & Path | Auth | Description |
 | :--- | :---: | :--- |
-| `GET /`, `/login`, `/app` | Public | Landing page, Login/Signup page, and authenticated CrowdWatch SPA |
-| `GET /api/info` | Public | Server capabilities (`mock`, `gpu`, `device`, `models`, privacy notice) |
-| `POST /api/auth/register` | Public | Create a new company workspace + admin user, returns JWT |
-| `POST /api/auth/login` | Public | Verify credentials (throttled at 8 failures / 60s -> HTTP 429), returns JWT |
-| `GET /api/auth/me` | JWT | Current user profile & company workspace thresholds |
-| `PATCH /api/auth/settings` | JWT | Update company-wide default capacity, density, conf & fall sensitivity |
-| `GET / POST /api/cameras` | JWT | List or create Gate/Hall cameras scoped to `company_id` |
-| `PATCH / DELETE /api/cameras/{id}` | JWT | Update role, counting line, thresholds, or delete camera |
-| `POST /api/upload` | JWT | Upload MP4/MOV/AVI/MKV/WEBM (validated extension & size limit); queues job or returns company-scoped SHA-256 cache hit |
-| `POST /api/sample` | JWT | Queue analysis on the bundled `test.mp4` sample |
-| `GET /api/jobs/{id}` | JWT | Job status, progress, summary KPIs, and gate counts |
-| `GET /api/jobs/{id}/video` | JWT / `?token=` | H.264 processed video with HTTP `206 Partial Content` byte-range seeking |
-| `GET /api/jobs/{id}/results` | JWT | Full frame-by-frame timeline, alert transitions, and searchable crop count |
-| `GET /api/jobs/{id}/alerts.csv` | JWT / `?token=` | Downloadable per-job alert timeline CSV |
-| `GET /api/history` | JWT | Recent jobs for the authenticated company |
-| `POST /api/search` | JWT | Text-to-person appearance search (`{query, source_filter, time_window, top_k}`) returning top-K thumbnails + `match_score` (0–100%) |
-| `GET /api/snapshots/{alert_id}` | JWT / `?token=` | Authenticated JPEG snapshot for an alert |
-| `GET /api/snapshots/thumb/{name}` | JWT / `?token=` | Authenticated person crop thumbnail returned by search |
-| `GET /api/alerts` | JWT | List unified alerts filtered by `type`, `status`, `camera_id` |
-| `PATCH /api/alerts/{id}` | JWT | Transition alert status (`new` -> `ack` -> `resolved`) |
-| `GET /api/analytics/occupancy` | JWT | Time-series occupancy samples across cameras/jobs |
-| `GET /api/analytics/traffic` | JWT | Hourly Gate IN/OUT totals |
-| `GET /api/analytics/summary` | JWT | Live inside count, peak count, total entries, active alerts, gate-vs-hall mismatch flag |
-| `GET /api/analytics/summary.csv` & `/api/export` | JWT / `?token=` | Export company-scoped analytics report as CSV |
+| `GET /`, `/login`, `/app`, `/favicon.ico` | Public | Landing, Login/Register, SPA workspace shell, SVG/PNG/ICO favicons |
+| `GET /api/info` | Public | Runtime capabilities (`mock`, `device`, `model`, `data_dir`, privacy notice) |
+| `POST /api/auth/register`, `login`, `GET /me`, `PATCH /settings` | Mixed | Tenant onboarding, throttled login (HTTP 429 on brute force), workspace settings |
+| `GET/POST /api/cameras`, `PATCH/DELETE /api/cameras/{id}` | JWT | Company-scoped Gate/Hall camera configuration |
+| `GET /api/cameras/{id}/video` | JWT / `?token=` | HTTP `206` Range playback for company-owned simulated cameras |
+| `POST /api/upload`, `POST /api/sample` | JWT | Queue batch analysis via `CrowdAnalyzer` with tenant-scoped SHA-256 cache |
+| `GET /api/jobs/{id}`, `/video`, `/results`, `/alerts.csv`, `GET /api/history` | JWT | Job status, HTTP `206` Range stream, full timeline JSON, CSV export, archive |
+| `POST /api/search` | JWT | Appearance search (`{query, source_filter, top_k}`) returning `match_score` (0–100%), timestamps & privacy notice |
+| `GET /api/snapshots/{alert_id}`, `GET /api/snapshots/thumb/{name}` | JWT / `?token=` | Strictly tenant-verified alert snapshots and search thumbnails |
+| `GET /api/alerts`, `PATCH /api/alerts/{id}` | JWT | List alerts and transition `new` -> `ack` -> `resolved` |
+| `GET /api/analytics/{occupancy|traffic|summary|summary.csv}`, `/api/export` | JWT | Time-series occupancy, hourly Gate flow, Gate vs Hall mismatch flag & CSV export |
+| `GET /api/demo/status`, `POST /load`, `POST /preanalyze` | JWT | Inspect, load, and background pre-analyze Stage 2 demo footage |
+| `GET /api/demo/video/{gate|hall}`, `GET /api/demo/overlays/{gate|hall}` | JWT | HTTP `206` Range Stage 2 video + cached timestamp-synchronized overlay JSON |
 
 ### WebSocket Contracts
 
-#### 1. `WS /ws/camera/{camera_id}?token=<jwt>&stream=1&mode=auto`
-- **Client -> Server** (for `webcam` / push sources): sends either raw JPEG binary frames or JSON `{"type": "frame", "jpeg_b64": "..."}`.
-- **Simulated Mode** (`source_type == "simulated"` with `stream=1`): server reads frames from `source_ref` (`test.mp4` or uploaded file) at real-time speed through the exact same `CrowdAnalyzer` pipeline and includes `"frame_b64"` in responses.
-- **Server -> Client JSON (`type: "telemetry"`)**:
+#### `WS /ws/camera/{camera_id}?token=<jwt>&stream=1&mode=auto`
+- **Client -> Server**: binary JPEG frames (or JSON `{"type": "frame", "jpeg_b64": "..."}`) when `source_type == "webcam"` or `mode == "push"`.
+- **Server -> Client (`type: "telemetry"`)**:
 ```json
 {
   "type": "telemetry",
@@ -189,87 +167,61 @@ On startup, `init_db()` safely upgrades pre-existing single-tenant `crowd.db` fi
   "oom_recovered": false
 }
 ```
-
-#### 2. `WS /ws/alerts?token=<jwt>`
-- Broadcasts company-scoped live alerts (`{"type": "alert", "alert": {...}, "summary": {...}}`), offline camera alerts when no frames arrive for `CAMERA_OFFLINE_SECS` (default `15s`), and periodic KPI updates (`{"type": "kpi", "summary": {...}}`).
+#### `WS /ws/alerts?token=<jwt>`
+- Sends `{"type": "init", "alerts": [...], "summary": {...}}` on connect and real-time `alert`, `alert_updated`, and `kpi` broadcasts (including `camera_offline` watchdog events).
 
 ---
 
-## Running on Google Colab + Cloudflare Tunnel
+## Google Colab & Two-Stage Presentation Guide
 
-1. Open [`colab_run.ipynb`](file:///c:/Users/USER/OneDrive/Desktop/MINI/colab_run.ipynb) in Google Colab and select **Runtime -> Change runtime type -> T4 GPU**.
-2. Run Cells 1–5 top to bottom:
-   - **Cell 1**: Verifies CUDA / T4 GPU (`nvidia-smi` & `torch.cuda.is_available()`).
-   - **Cell 2**: Mounts Google Drive (`drive.mount('/content/drive')`) and binds `DATA_DIR=/content/drive/MyDrive/crowd_data` so database rows, FAISS embeddings, snapshots, and uploads survive runtime restarts.
-   - **Cell 3**: Clones or pulls the repository and runs `pip install -r requirements.txt` (single `pip install`, no Node/npm needed).
-   - **Cell 4**: Seeds the demo workspace & simulated cameras (`python seed_demo.py`) if not already initialized.
-   - **Cell 5**: Starts `uvicorn server:app --host 0.0.0.0 --port 8000` in background logging to `server.log`, waits for `/api/info` health check, installs `cloudflared`, and prints the live `https://*.trycloudflare.com` URL.
-3. Open the printed HTTPS URL in your browser and sign in with **Sign in as Demo Workspace** (`demo@crowdwatch.ai` / `demo123`), or register your own company workspace.
+### 1. Running on Google Colab
+1. Open [colab_run.ipynb](file:///c:/Users/USER/OneDrive/Desktop/MINI/colab_run.ipynb) in Google Colab and choose **Runtime -> Change runtime type -> T4 GPU**.
+2. Execute cells top-to-bottom:
+   - **Step 1**: Verify T4 GPU (`nvidia-smi`).
+   - **Step 2** *(optional)*: Mount Google Drive so `DATA_DIR` persists under `/content/drive/MyDrive/crowd_data` and large demo clips can live in `/content/drive/MyDrive/crowd_demo_videos`.
+   - **Step 3**: Clone/pull repo and `pip install -r requirements.txt`.
+   - **Step 4**: Run `python3 selftest.py` to inspect the 12-check GPU audit table.
+   - **Step 5**: Run `python3 prepare_demo.py` to pre-analyze `demo_videos/gate.mp4` and `demo_videos/hall.mp4` (`test.mp4` fallback if omitted).
+   - **Step 6 & 7**: Launch `server.py` + Cloudflare Quick Tunnel and open the printed `https://*.trycloudflare.com/app#demo` URL.
 
 > [!IMPORTANT]
-> Keep the Colab browser tab open while demoing so Google Colab does not suspend the runtime, and note that Cloudflare Quick Tunnel assigns a fresh random `trycloudflare.com` URL on each session restart.
+> Keep the Colab browser tab active so Colab does not idle-disconnect, and expect a fresh `*.trycloudflare.com` HTTPS URL each session (HTTPS is required by Chrome/iOS/Android for `getUserMedia` camera access).
 
-### Two-Camera Demo Options
-- **Option A — Zero Hardware (Instant Demo)**: Open **Dashboard** or **Cameras** after running `seed_demo.py`; **Main Gate** and **Main Hall** both stream from `test.mp4` (or any uploaded video) using simulated server pipelines, complete with Gate vs. Hall headcount comparison, density heatmap, alerts, and person search.
-- **Option B — Two Physical Cameras (Laptop + Phone over HTTPS)**:
-  1. Switch **Main Gate** and **Main Hall** to `Browser webcam` in the **Cameras** page.
-  2. Open **Camera 1 (Gate)** on your laptop browser tab and click **Start Camera**, selecting your laptop webcam.
-  3. Open the same `https://*.trycloudflare.com` URL on your **phone's mobile browser** (HTTPS satisfies `getUserMedia` permission requirements on iOS/Android), log into the same workspace, open **Main Hall**, and start the phone camera. Both feeds update live on the dashboard.
+### 2. Recording Demo Videos (`demo_videos/`)
+See [`demo_videos/README.md`](file:///c:/Users/USER/OneDrive/Desktop/MINI/demo_videos/README.md) for recording specs (`720p`, `25–30 fps`, `60–120 s`, under `~50 MB`, H.264 `.mp4`, optional `ground_truth.json` and `DEMO_VIDEOS_DIR` env override).
+
+### 3. Presenting the Two-Stage Guided Demo (`#demo`)
+Sign in (`demo@crowdwatch.ai` / `demo123`) and click **Live Camera Proof & Guided Demo** (or open `/app#demo`):
+- **Step 1 — Live Camera Proof**: Start laptop webcam (`getUserMedia`), inspect live boxes, IDs, heatmap, optional fall skeleton, FPS & latency ms. (Optionally open a second tab/phone on Dashboard for simultaneous 2-camera streaming.)
+- **Step 2 — Gate Counting**: Play pre-analyzed `Main Gate` over HTTP Range with synced counting-line overlays and `IN` / `OUT` / `inside` counts.
+- **Step 3 — Hall Density & Fall Alert**: Play `Main Hall` with spatial density grid, speed (`bh/s`), occupancy vs capacity warnings, and fall snapshots.
+- **Step 4 — Person Search**: Query `"man in red hoodie"` (no face recognition), review `0–100%` match scores, and click **Jump to timestamp**.
+- **Step 5 — Alerts & Analytics**: Acknowledge/resolve alerts, inspect Gate vs Hall mismatch & charts, and **Export CSV**.
 
 ---
 
-## CLI, Seeding, Benchmarks & Tests
+## Automated Verification, Benchmarking & Tuning
 
-### Standalone CLI (`crowd_density.py`)
 ```bash
-# Mock CPU run on bundled test.mp4
-python crowd_density.py --source test.mp4 --role hall --capacity 25 --mock --no-show
-
-# Real YOLO + Gate line counter + Fall detector + OpenCLIP indexing
-python crowd_density.py --source gate.mp4 --role gate --counting-line 0.15,0.55,0.85,0.55 --enable-fall --enable-search --no-show
-```
-
-### Server, Seeding & Benchmarking
-```bash
-# Run server in CPU mock mode
-python server.py --mock --port 8000
-
-# Seed demo company + simulated Main Gate & Main Hall cameras
-python seed_demo.py --mock
-
-# Profile per-stage latency and FPS across frames
-python benchmark.py --frames 50 --mock
-```
-
-### Automated Test Suite
-```bash
-# Run unit & live WebSocket E2E tests
+python selftest.py --mock                    # Full 12-check CPU simulation self-test table
+python selftest.py                           # Full GPU inference verification (on Colab T4)
+python prepare_demo.py [--mock] [--reanalyze]
 python -m unittest -v tests/test_crowdwatch.py
-
-# Run authenticated REST API smoke test against a running server
-python test_api.py
+python test_api.py                           # Against running server on port 8000
+python benchmark.py --frames 50 [--mock]     # Stage-by-stage ms/FPS telemetry
 ```
 
----
-
-## Tuning Guide
-
-| Parameter | Default | Recommendation |
-| :--- | :--- | :--- |
-| `--conf` / Camera Conf | `0.25` (live) / `0.15` (upload) | Raise to `0.35–0.45` in clean lighting to eliminate ghost detections; lower to `0.15–0.20` for dense overhead footage. |
-| `--density-alert` | `0.66` | Normalized adaptive Gaussian density threshold (`0.0–1.0`) for **HIGH DENSITY** alerts. |
-| `capacity` | `50` (Hall) / `500` (Upload) | Triggers an amber **80% capacity warning** and a red **Over Capacity** alert at >= 100%. |
-| `--imgsz` (live vs upload) | `640` (live) / `1280` (upload) | Keep `640` (with `yolov8s.pt`) on T4 live feeds for >=10 FPS across 2 simultaneous cameras. |
-| Webcam capture FPS / width | `8 fps` / `640px` | Adjust in browser camera controls; lower to `5–6 fps` if cellular/tunnel uplink bandwidth is constrained. |
-| `fall_sensitivity` | `0.60` | Scales required sustained horizontal duration (~1.0s–2.5s) and vertical hip/head drop ratio. Raise carefully to minimize false alarms on crouching visitors. |
-| `CAMERA_OFFLINE_SECS` | `15.0` | Env variable controlling seconds without frames before raising a `camera_offline` alert. |
+### Tuning Guide
+- **`conf` (`0.25` live / `0.15` upload)**: Increase to `0.35` to cut background false positives; lower to `0.15–0.20` for dense small overhead targets.
+- **Counting Line**: Drag P1/P2 in `#cameras` so the line crosses clean walkway mid-sections with ~`0.025` normalized hysteresis.
+- **Hall `capacity` & `density_alert`**: Triggers amber warning at `80%` capacity and red breach at `>= 100%` capacity, plus adaptive Gaussian hotspot saturation (`density_alert`, default `0.66`).
+- **`fall_sensitivity` (`0.60`)**: Tunes required sustained lying duration (~`1.2s–2.4s`), torso horizontal angle, and aspect-ratio flip.
+- **Live capture FPS / `imgsz`**: Browser sends `~8 fps` @ `640px` (`yolov8s.pt` in live mode) for `>= 10` processed fps across 2 concurrent T4 cameras.
 
 ---
 
-## Honest Known Limitations & Privacy Boundary
-
-- **Open-Set Appearance Search (OpenCLIP)**: Person search indexes visual clothing/body appearance crops (~1 crop/second/track) using OpenCLIP `ViT-B-32` embeddings; it does **not** perform facial recognition or biometric identification. Visual similarity scores (`match_score`, normalized `0–100%`) are comparative rankings rather than calibrated probabilities—lighting shifts, partial occlusions, and similar attire colors across bystanders can produce false positives.
-- **Monocular Fall Detection (MediaPipe Pose + BBox Heuristic)**: MediaPipe operates on cropped bounding boxes. At wide overhead camera angles, very small person crops (`< 64px`), or heavy crowd occlusion, skeleton landmarks may fail to resolve and fall back to aspect-ratio + vertical drop heuristics, which cannot always distinguish deliberate floor sitting/bending from accidental falls without tuning `fall_sensitivity` and camera mounting height.
-- **Track-ID Gate Counting Across Severe Occlusion**: Hysteresis (`0.025` normalized deadband) and 12-frame ID-switch proximity bridging prevent oscillation jitter near the virtual line, but tightly packed groups crossing side-by-side in low-framerate streams can still cause occasional under-counting or missed crossings.
-- **Cloudflare Quick Tunnel & Free Colab Runtime**: Free `trycloudflare.com` URLs expire whenever the tunnel restarts, and Colab T4 sessions disconnect if left completely idle; persistent storage relies on Google Drive staying mounted at `/content/drive/MyDrive/crowd_data`.
-- **Mock Mode Fabrication**: Launching with `--mock` replaces GPU inference (YOLO, MediaPipe, OpenCLIP) with deterministic synthetic detections and appearance tag matching so every endpoint and dashboard panel can be verified without a GPU.
+## Honest Known Limitations
+- **CLIP Appearance Search**: OpenCLIP `ViT-B-32` matches visual clothing/posture descriptors only (**no facial recognition**). Normalized `0–100%` `match_score` values are comparative similarity rankings rather than calibrated probabilities; lighting shifts and similar outfits can yield false positives.
+- **MediaPipe Pose on Small / Occluded Crops**: Below ~64px height or in heavy crowd overlap, MediaPipe landmarks may not resolve and `FallDetector` falls back to bounding-box aspect + drop heuristics, where sitting/crouching near the floor can resemble a fall without careful `fall_sensitivity` calibration.
+- **Tunnel Latency & Colab Quotas**: Free Cloudflare Quick Tunnel bandwidth varies by network, and Colab free-tier T4 runtimes hibernate if the tab closes or stays idle.
+- **CPU `--mock` Mode**: Replaces GPU detection/pose/CLIP models with deterministic synthetic pedestrians and HSV histograms for hardware-free verification.

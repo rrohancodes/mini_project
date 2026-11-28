@@ -31,14 +31,31 @@ OUTPUTS_DIR = DATA_DIR / "outputs"
 SNAPSHOTS_DIR = DATA_DIR / "snapshots"
 THUMBNAILS_DIR = DATA_DIR / "thumbnails"
 FAISS_DIR = DATA_DIR / "faiss"
+DEMO_CACHE_DIR = DATA_DIR / "demo_cache"
 STATIC_DIR = BASE_DIR / "static"
+
+# Configurable demo videos directory (defaults to ./demo_videos; can point to Google Drive)
+_demo_env = os.environ.get("DEMO_VIDEOS_DIR")
+DEMO_VIDEOS_DIR = Path(_demo_env).expanduser().resolve() if _demo_env else (BASE_DIR / "demo_videos")
 
 # Legacy directories kept readable for seamless migration from older server runs
 LEGACY_OUTPUTS_DIR = BASE_DIR / "outputs"
 LEGACY_UPLOADS_DIR = BASE_DIR / "uploads"
 
-for _d in (DATA_DIR, UPLOADS_DIR, OUTPUTS_DIR, SNAPSHOTS_DIR, THUMBNAILS_DIR, FAISS_DIR, STATIC_DIR):
+for _d in (DATA_DIR, UPLOADS_DIR, OUTPUTS_DIR, SNAPSHOTS_DIR, THUMBNAILS_DIR, FAISS_DIR, DEMO_CACHE_DIR, STATIC_DIR):
     _d.mkdir(parents=True, exist_ok=True)
+
+
+def resolve_demo_video_path(kind: str) -> tuple[Path, bool]:
+    """Return `(video_path, is_fallback)` for `kind` in `{'gate', 'hall'}`.
+
+    Checks `DEMO_VIDEOS_DIR/<kind>.mp4` first, falling back cleanly to bundled `test.mp4`.
+    """
+    k = "gate" if str(kind).lower() == "gate" else "hall"
+    candidate = DEMO_VIDEOS_DIR / f"{k}.mp4"
+    if candidate.exists() and candidate.is_file():
+        return candidate, False
+    return BASE_DIR / "test.mp4", True
 
 
 def get_jwt_secret() -> str:
