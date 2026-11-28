@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Sign in — CrowdWatch</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet"/>
+  <link rel="stylesheet" href="/static/css/theme.css"/>
+</head>
+<body style="min-height:100vh;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:24px;position:relative;overflow-x:hidden;">
+  <div style="position:absolute;top:15%;left:50%;transform:translateX(-50%);width:540px;height:260px;background:radial-gradient(ellipse at center,rgba(242,107,29,0.22),transparent 70%);filter:blur(32px);pointer-events:none;"></div>
+
+  <a href="/" style="display:flex;align-items:center;gap:10px;font-weight:800;font-size:1.15rem;margin-bottom:22px;position:relative;z-index:2;">
+    <svg width="30" height="30" viewBox="0 0 32 32" fill="none">
+      <path d="M16 2L28 9V23L16 30L4 23V9L16 2Z" stroke="#F26B1D" stroke-width="2.5" fill="rgba(242,107,29,0.16)"/>
+      <circle cx="16" cy="16" r="4.5" fill="#F26B1D"/>
+    </svg>
+    <span>CrowdWatch</span>
+  </a>
+
+  <div class="cw-card cw-fade-in" style="width:100%;max-width:430px;padding:28px;position:relative;z-index:2;box-shadow:0 24px 64px rgba(0,0,0,0.5);">
+    <div style="display:flex;background:var(--bg-inset);border-radius:999px;padding:4px;border:1px solid var(--border-subtle);margin-bottom:22px;">
+      <button id="tabLogin" type="button" class="cw-pill active" style="flex:1;justify-content:center;border:none;padding:9px 12px;">Sign in</button>
+      <button id="tabRegister" type="button" class="cw-pill" style="flex:1;justify-content:center;border:none;padding:9px 12px;">Create Company</button>
+    </div>
+
+    <div id="authErrorBox" style="display:none;background:var(--red-soft);border:1px solid rgba(239,68,68,0.45);color:#FCA5A5;border-radius:12px;padding:10px 14px;font-size:0.83rem;margin-bottom:16px;"></div>
+
+    <!-- Sign in Form -->
+    <form id="loginForm" style="display:flex;flex-direction:column;gap:14px;">
+      <div>
+        <label style="display:block;font-size:0.8rem;color:var(--text-secondary);margin-bottom:6px;">Work email</label>
+        <input id="loginEmail" type="email" required class="cw-input" placeholder="demo@crowdwatch.ai"/>
+      </div>
+      <div>
+        <label style="display:block;font-size:0.8rem;color:var(--text-secondary);margin-bottom:6px;">Password</label>
+        <input id="loginPassword" type="password" required class="cw-input" placeholder="••••••••"/>
+      </div>
+      <button type="submit" id="loginSubmitBtn" class="cw-btn cw-btn-primary" style="width:100%;margin-top:4px;padding:12px;">Sign in to Workspace</button>
+
+      <div style="border-top:1px solid var(--border-subtle);padding-top:14px;margin-top:4px;text-align:center;">
+        <button type="button" id="demoFillBtn" class="cw-btn cw-btn-ghost" style="width:100%;font-size:0.82rem;">
+          Sign in with Demo Venue Account
+        </button>
+        <div style="font-size:0.74rem;color:var(--text-muted);margin-top:8px;">
+          Demo credentials: <code>demo@crowdwatch.ai</code> / <code>demo123</code>
+        </div>
+      </div>
+    </form>
+
+    <!-- Register Form -->
+    <form id="registerForm" style="display:none;flex-direction:column;gap:13px;">
+      <div>
+        <label style="display:block;font-size:0.8rem;color:var(--text-secondary);margin-bottom:6px;">Organization / Venue name</label>
+        <input id="regCompany" type="text" required minlength="2" class="cw-input" placeholder="Metro Station Terminal B"/>
+      </div>
+      <div>
+        <label style="display:block;font-size:0.8rem;color:var(--text-secondary);margin-bottom:6px;">Your name</label>
+        <input id="regName" type="text" required minlength="2" class="cw-input" placeholder="Rohan Sharma"/>
+      </div>
+      <div>
+        <label style="display:block;font-size:0.8rem;color:var(--text-secondary);margin-bottom:6px;">Work email</label>
+        <input id="regEmail" type="email" required class="cw-input" placeholder="operator@venue.com"/>
+      </div>
+      <div>
+        <label style="display:block;font-size:0.8rem;color:var(--text-secondary);margin-bottom:6px;">Password (min 6 chars)</label>
+        <input id="regPassword" type="password" required minlength="6" class="cw-input" placeholder="••••••••"/>
+      </div>
+      <button type="submit" id="regSubmitBtn" class="cw-btn cw-btn-primary" style="width:100%;margin-top:4px;padding:12px;">Create Tenant Workspace</button>
+    </form>
+  </div>
+
+  <script type="module">
+    import { saveSession, getToken } from '/static/js/auth.js';
+
+    const params = new URLSearchParams(window.location.search);
+    const nextUrl = params.get('next') || '/app#dashboard';
+    if (getToken()) {
+      window.location.href = nextUrl;
+    }
+
+    const tabLogin = document.getElementById('tabLogin');
+    const tabRegister = document.getElementById('tabRegister');
+    const loginForm = document.getElementById('loginForm');
+    const registerForm = document.getElementById('registerForm');
+    const errBox = document.getElementById('authErrorBox');
+
+    function setTab(mode) {
+      errBox.style.display = 'none';
+      if (mode === 'register') {
+        tabRegister.classList.add('active');
+        tabLogin.classList.remove('active');
+        loginForm.style.display = 'none';
+        registerForm.style.display = 'flex';
+      } else {
+        tabLogin.classList.add('active');
+        tabRegister.classList.remove('active');
+        loginForm.style.display = 'flex';
+        registerForm.style.display = 'none';
+      }
+    }
+    if (params.get('tab') === 'register') setTab('register');
+
+    tabLogin.addEventListener('click', () => setTab('login'));
+    tabRegister.addEventListener('click', () => setTab('register'));
+
+    function showErr(msg) {
+      errBox.textContent = msg;
+      errBox.style.display = 'block';
+    }
+
+    async function doLogin(email, password) {
+      errBox.style.display = 'none';
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Sign in failed.');
+        saveSession(data);
+        window.location.href = nextUrl;
+      } catch (err) {
+        showErr(err.message);
+      }
+    }
+
+    loginForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      await doLogin(
+        document.getElementById('loginEmail').value.trim(),
+        document.getElementById('loginPassword').value
+      );
+    });
+
+    document.getElementById('demoFillBtn').addEventListener('click', async () => {
+      document.getElementById('loginEmail').value = 'demo@crowdwatch.ai';
+      document.getElementById('loginPassword').value = 'demo123';
+      await doLogin('demo@crowdwatch.ai', 'demo123');
+    });
+
+    registerForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      errBox.style.display = 'none';
+      try {
+        const res = await fetch('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            company_name: document.getElementById('regCompany').value.trim(),
+            full_name: document.getElementById('regName').value.trim(),
+            email: document.getElementById('regEmail').value.trim(),
+            password: document.getElementById('regPassword').value,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Registration failed.');
+        saveSession(data);
+        window.location.href = nextUrl;
+      } catch (err) {
+        showErr(err.message);
+      }
+    });
+  </script>
+</body>
+</html>

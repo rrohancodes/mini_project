@@ -1,63 +1,128 @@
+"""CrowdWatch Backend Server (FastAPI + YOLOv8 CrowdAnalyzer + Multi-Tenant SQLite + WebSockets).
+
+Supports:
+  - Google Colab T4 GPU single-model shared inference + Cloudflare quick tunnel deployment
+  - `--mock` simulation engine for CPU / zero-GPU development & testing
+  - Multi-company JWT authentication & complete tenant isolation (`company_id`)
+  - Simultaneous live multi-camera WebSocket streams (`gate` and `hall` roles) with latest-frame-only drop queue
+  - Batch video upload processing via shared in-process `CrowdAnalyzer`, SHA-256 caching, and H.264 streaming
+  - MediaPipe Pose fall detection (with bbox fallback) + OpenCLIP/FAISS semantic person search
+  - Unified real-time alerts over `WS /ws/alerts`, snapshot serving, and analytics CSV exports
+"""
+
+from __future__ import annotations
+
 import argparse
 import asyncio
+import base64
 import csv
 import datetime
 import hashlib
+import io
 import json
-import os
+import logging
 import queue
 import shutil
-import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
+import cv2
+import numpy as np
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from core.analytics import export_analytics_csv, get_analytics_summary, get_hourly_traffic, get_occupancy_series
+from core.auth import (
+    create_access_token,
+    decode_token,
+    get_current_claims,
+    hash_password,
+    login_throttle,
+    verify_password,
+)
+from core.config import (
+    BASE_DIR,
+    DATA_DIR,
+    DB_PATH,
+    OUTPUTS_DIR,
+    SNAPSHOTS_DIR,
+    STATIC_DIR,
+    THUMBNAILS_DIR,
+    UPLOADS_DIR,
+)
+from core.db import (
+    db_create_alert,
+    db_create_camera,
+    db_create_company_and_user,
+    db_delete_camera,
+    db_find_cached_job,
+    db_get_company,
+    db_get_history,
+    db_get_job,
+    db_get_camera,
+    db_get_snapshot_owner,
+    db_get_user_by_email,
+    db_get_user_by_id,
+    db_insert_job,
+    db_insert_occupancy_sample,
+    db_list_alerts,
+    db_list_cameras,
+    db_lock,
+    db_update_alert_status,
+    db_update_camera,
+    db_update_company_settings,
+    db_update_job_done,
+    db_update_job_error,
+    get_db_connection,
+    init_db,
+    resolve_job_output_file,
+    utc_now_iso,
+)
+from core.fall import FallDetector
+from core.gate import GateCounter
+from core.live import alert_hub, camera_manager, resolve_simulated_video
+from core.search import PersonIndexer, search_people_by_description
+from crowd_density import CrowdAnalyzer, mock_detect_people
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+log = logging.getLogger("crowdwatch")
 
 # -----------------------------------------------------------------------------
-# Configuration & Arguments
+# Configuration & CLI Arguments
 # -----------------------------------------------------------------------------
-parser = argparse.ArgumentParser(description="Neural Topology Mapping - Crowd Analytics Server")
+parser = argparse.ArgumentParser(description="CrowdWatch — Neural Topology Mapping Server")
 parser.add_argument("--mock", action="store_true", help="Run in mock mode (no GPU/YOLO required)")
-parser.add_argument("--port", type=int, default=8000, help="Port to run server on")
+parser.add_argument("--port", type=int, default=8000, help="Port to bind HTTP/WS server")
 parser.add_argument("--host", default="0.0.0.0", help="Host address to bind")
-parser.add_argument("--model", default="yolov8m.pt", help="YOLO model path for real inference")
-parser.add_argument("--imgsz", type=int, default=1280, help="Inference resolution")
+parser.add_argument("--model", default="yolov8m.pt", help="YOLO model weights path")
+parser.add_argument("--imgsz", type=int, default=1280, help="Default inference resolution for uploaded videos")
 parser.add_argument("--capacity", type=int, default=500, help="Default venue capacity limit")
 parser.add_argument("--density-alert", type=float, default=0.66, help="Default density alert ratio")
 parser.add_argument("--conf", type=float, default=0.15, help="Default YOLO confidence threshold")
-args, unknown = parser.parse_known_args()
+args, _unknown = parser.parse_known_args()
 
-MOCK_MODE = args.mock
+MOCK_MODE = bool(args.mock)
 MODEL_NAME = args.model
-DEFAULT_IMGSZ = args.imgsz
-PORT = args.port
+DEFAULT_IMGSZ = int(args.imgsz)
+PORT = int(args.port)
 HOST = args.host
-DEFAULT_CAPACITY = args.capacity
-DEFAULT_DENSITY_ALERT = args.density_alert
-DEFAULT_CONF = args.conf
+DEFAULT_CAPACITY = int(args.capacity)
+DEFAULT_DENSITY_ALERT = float(args.density_alert)
+DEFAULT_CONF = float(args.conf)
 
-BASE_DIR = Path(__file__).resolve().parent
-UPLOADS_DIR = BASE_DIR / "uploads"
-OUTPUTS_DIR = BASE_DIR / "outputs"
-DATA_DIR = BASE_DIR / "data"
-STATIC_DIR = BASE_DIR / "static"
-DB_PATH = DATA_DIR / "crowd.db"
-
-for d in [UPLOADS_DIR, OUTPUTS_DIR, DATA_DIR, STATIC_DIR]:
-    d.mkdir(parents=True, exist_ok=True)
-
-# -----------------------------------------------------------------------------
-# Device & Hardware Detection
-# -----------------------------------------------------------------------------
 if MOCK_MODE:
     DEVICE_STR = "Mock Mode (Simulation Engine)"
     ACTIVE_MODEL_STR = "YOLOv8m (Simulated - Mock Mode)"
@@ -65,6 +130,7 @@ else:
     DEVICE_STR = "CPU"
     try:
         import torch
+
         if torch.cuda.is_available():
             DEVICE_STR = f"CUDA:0 ({torch.cuda.get_device_name(0)})"
         else:
@@ -73,65 +139,21 @@ else:
         DEVICE_STR = "CPU (PyTorch not detected)"
     ACTIVE_MODEL_STR = MODEL_NAME
 
-print("\n" + "=" * 65)
-print("  NEURAL TOPOLOGY MAPPING: CROWD SURGE & COMPRESSION MITIGATION")
-print("=" * 65)
-print(f"  Execution Mode : {'[MOCK MODE - NO YOLO REQUIRED]' if MOCK_MODE else '[REAL YOLO INFERENCE]'}")
-print(f"  Compute Device : {DEVICE_STR}")
-print(f"  Tracking Model : {ACTIVE_MODEL_STR}")
-print(f"  Ingestion Imgsz: {DEFAULT_IMGSZ}")
-print(f"  Web Interface  : http://localhost:{PORT}")
-print("=" * 65 + "\n")
-
-# -----------------------------------------------------------------------------
-# SQLite Database Management
-# -----------------------------------------------------------------------------
-db_lock = threading.Lock()
-
-def get_db_connection():
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-def init_db():
-    with db_lock:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY,
-                filename TEXT,
-                sha256 TEXT,
-                status TEXT,
-                created_at TEXT,
-                finished_at TEXT,
-                max_people INTEGER,
-                peak_density REAL,
-                median_speed REAL,
-                risk_level TEXT,
-                model TEXT,
-                device TEXT,
-                mock INTEGER DEFAULT 0
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS alert_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id TEXT,
-                time_s REAL,
-                alert TEXT,
-                state TEXT,
-                peak_density REAL,
-                hotspot_people INTEGER,
-                median_speed_bh REAL,
-                FOREIGN KEY (job_id) REFERENCES jobs (id)
-            )
-        """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_jobs_sha256 ON jobs (sha256)")
-        conn.commit()
-        conn.close()
+log.info("=" * 64)
+log.info("  CROWDWATCH — NEURAL TOPOLOGY MAPPING & SURGE MITIGATION")
+log.info("  Mode     : %s", "MOCK (No GPU)" if MOCK_MODE else "REAL INFERENCE")
+log.info("  Device   : %s", DEVICE_STR)
+log.info("  Model    : %s", ACTIVE_MODEL_STR)
+log.info("  DATA_DIR : %s", DATA_DIR)
+log.info("  DB_PATH  : %s", DB_PATH)
+log.info("=" * 64)
 
 init_db()
+
+
+# -----------------------------------------------------------------------------
+# Helpers: SHA-256, Cleanup, H.264 Encoding
+# -----------------------------------------------------------------------------
 
 def compute_sha256(filepath: Path) -> str:
     hasher = hashlib.sha256()
@@ -140,183 +162,62 @@ def compute_sha256(filepath: Path) -> str:
             hasher.update(chunk)
     return hasher.hexdigest()
 
-def db_find_cached_job(file_sha256: str) -> Optional[dict]:
-    with db_lock:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT * FROM jobs 
-            WHERE sha256 = ? AND status = 'done'
-            ORDER BY finished_at DESC LIMIT 1
-        """, (file_sha256,))
-        row = cur.fetchone()
-        if not row:
-            conn.close()
-            return None
-        
-        job_data = dict(row)
-        video_path = OUTPUTS_DIR / f"{job_data['id']}.mp4"
-        if not video_path.exists():
-            conn.close()
-            return None
-        
-        # Load associated events
-        cur.execute("""
-            SELECT time_s, alert, state, peak_density, hotspot_people, median_speed_bh 
-            FROM alert_events WHERE job_id = ? ORDER BY time_s ASC
-        """, (job_data["id"],))
-        events = [dict(r) for r in cur.fetchall()]
-        conn.close()
-        job_data["events"] = events
-        return job_data
 
-def db_insert_job(job: dict):
+def cleanup_old_jobs(keep: int = 8) -> None:
+    """Retain most recent `keep` jobs' video payloads to protect ephemeral Colab disk space."""
     with db_lock:
         conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT OR REPLACE INTO jobs 
-            (id, filename, sha256, status, created_at, finished_at, max_people, peak_density, median_speed, risk_level, model, device, mock)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            job["id"], job["filename"], job.get("sha256"), job["status"],
-            job["created_at"], job.get("finished_at"), job.get("max_people"),
-            job.get("peak_density"), job.get("median_speed"), job.get("risk_level"),
-            job.get("model", ACTIVE_MODEL_STR), job.get("device", DEVICE_STR),
-            1 if job.get("mock") else 0
-        ))
-        conn.commit()
+        all_ids = [r[0] for r in conn.execute("SELECT id FROM jobs ORDER BY created_at DESC").fetchall()]
         conn.close()
-
-def db_update_job_done(job_id: str, results: dict, model_str: str, device_str: str):
-    finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    with db_lock:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("""
-            UPDATE jobs SET
-                status = 'done',
-                finished_at = ?,
-                max_people = ?,
-                peak_density = ?,
-                median_speed = ?,
-                risk_level = ?,
-                model = ?,
-                device = ?
-            WHERE id = ?
-        """, (
-            finished_at,
-            results.get("max_people", 0),
-            results.get("peak_density", 0.0),
-            results.get("median_speed"),
-            results.get("risk_level", "LOW"),
-            model_str,
-            device_str,
-            job_id
-        ))
-        # Clear existing events for this job if any
-        cur.execute("DELETE FROM alert_events WHERE job_id = ?", (job_id,))
-        for ev in results.get("events", []):
-            cur.execute("""
-                INSERT INTO alert_events (job_id, time_s, alert, state, peak_density, hotspot_people, median_speed_bh)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (
-                job_id,
-                ev.get("time_s", 0.0),
-                ev.get("alert", ""),
-                ev.get("state", ""),
-                ev.get("peak_density", 0.0),
-                ev.get("hotspot_people", 0),
-                ev.get("median_speed_bh")
-            ))
-        conn.commit()
-        conn.close()
-
-def db_update_job_error(job_id: str, message: str):
-    finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    with db_lock:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("""
-            UPDATE jobs SET status = 'error', finished_at = ? WHERE id = ?
-        """, (finished_at, job_id))
-        conn.commit()
-        conn.close()
-
-def db_get_history(limit: int = 10):
-    with db_lock:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT j.*, COUNT(e.id) as alert_count
-            FROM jobs j
-            LEFT JOIN alert_events e ON j.id = e.job_id AND e.state = 'START'
-            GROUP BY j.id
-            ORDER BY j.created_at DESC
-            LIMIT ?
-        """, (limit,))
-        rows = [dict(r) for r in cur.fetchall()]
-        conn.close()
-        return rows
-
-def cleanup_old_jobs(keep: int = 5):
-    """Retains the most recent `keep` jobs' files and purges older job artifacts."""
-    with db_lock:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT id FROM jobs ORDER BY created_at DESC")
-        all_ids = [r[0] for r in cur.fetchall()]
-        conn.close()
-    
     if len(all_ids) <= keep:
         return
-        
-    ids_to_purge = all_ids[keep:]
-    for jid in ids_to_purge:
-        # Purge files
+    for jid in all_ids[keep:]:
         for f in UPLOADS_DIR.glob(f"{jid}.*"):
-            try: f.unlink(missing_ok=True)
-            except Exception: pass
+            try:
+                f.unlink(missing_ok=True)
+            except Exception:
+                pass
         for f in OUTPUTS_DIR.glob(f"{jid}*"):
-            try: f.unlink(missing_ok=True)
-            except Exception: pass
+            try:
+                f.unlink(missing_ok=True)
+            except Exception:
+                pass
 
-# -----------------------------------------------------------------------------
-# Video Encoding (ffmpeg / H.264 Transcoder)
-# -----------------------------------------------------------------------------
-def generate_fallback_timeline(peak_val: int = 46, duration_s: float = 9.6) -> list:
-    """Generates smooth, realistic per-second headcount telemetry for mock & cached jobs."""
+
+def generate_fallback_timeline(peak_val: int = 46, duration_s: float = 21.2) -> list:
     import math
+
     timeline = []
-    step_s = 0.1
+    step_s = 0.2
     t_val = 0.0
-    peak = max(int(peak_val or 46), 18)
-    base = max(int(peak * 0.4), 8)
+    peak = max(int(peak_val or 46), 14)
+    base = max(int(peak * 0.4), 6)
     while t_val <= duration_s:
         x = t_val / max(duration_s, 0.1)
         curve = math.exp(-((x - 0.48) ** 2) / 0.06)
-        c_count = int(base + (peak - base) * curve + 2 * math.sin(t_val * 3))
+        c_count = int(base + (peak - base) * curve + 2 * math.sin(t_val * 2.5))
         c_count = max(min(c_count, peak), base)
         timeline.append({
             "t": round(t_val, 2),
             "c": c_count,
             "peak": round(1.2 + 1.65 * curve, 2),
-            "spd": round(0.75 + 0.3 * math.cos(t_val * 2), 2)
+            "spd": round(0.75 + 0.3 * math.cos(t_val * 2), 2),
         })
         t_val = round(t_val + step_s, 2)
     return timeline
 
+
 def get_ffmpeg_executable() -> str:
     try:
         import imageio_ffmpeg
+
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
-        sys_ffmpeg = shutil.which("ffmpeg")
-        return sys_ffmpeg if sys_ffmpeg else "ffmpeg"
+        return shutil.which("ffmpeg") or "ffmpeg"
+
 
 def transcode_to_h264(input_path: Path, output_path: Path) -> bool:
     ffmpeg_exe = get_ffmpeg_executable()
-    # libx264, yuv420p, +faststart, even width/height
     cmd = [
         ffmpeg_exe, "-y",
         "-i", str(input_path),
@@ -324,139 +225,169 @@ def transcode_to_h264(input_path: Path, output_path: Path) -> bool:
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
         "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        str(output_path)
+        str(output_path),
     ]
     try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
         return True
-    except Exception as e:
-        print(f"[FFMPEG TRANSCODE ERROR] Failed transcoding {input_path}: {e}")
+    except Exception as exc:
+        log.warning("FFmpeg transcode failed (%s): %s", input_path.name, exc)
         return False
 
-# -----------------------------------------------------------------------------
-# Job Queue & Background Worker
-# -----------------------------------------------------------------------------
-JOBS = {}
-job_queue = queue.Queue()
-
-def background_worker():
-    while True:
-        try:
-            job_item = job_queue.get()
-            if job_item is None:
-                break
-            
-            job_id = job_item["id"]
-            job = JOBS.get(job_id)
-            if not job:
-                job_queue.task_done()
-                continue
-            
-            # If already cached, mark done immediately
-            if job.get("cached"):
-                job["status"] = "done"
-                job["progress"] = 100
-                job["message"] = "Cached analysis retrieved instantly via SHA-256."
-                job_queue.task_done()
-                continue
-            
-            if MOCK_MODE:
-                run_mock_job(job, job_item.get("params", {}))
-            else:
-                run_real_job(job, job_item.get("params", {}))
-                
-            cleanup_old_jobs(keep=5)
-            job_queue.task_done()
-        except Exception as e:
-            print(f"[WORKER UNEXPECTED ERROR]: {e}")
-            time.sleep(1)
 
 def get_mock_annotated_video() -> Optional[Path]:
-    """Returns the path to the pre-transcoded web-native H.264 video or out.mp4 for rich mock playback."""
-    annotated = DATA_DIR / "mock_annotated.mp4"
-    if annotated.exists() and annotated.stat().st_size > 1000000:
-        return annotated
-    annotated_mirror = BASE_DIR / "mini_project-main" / "mini_project-main" / "data" / "mock_annotated.mp4"
-    if annotated_mirror.exists() and annotated_mirror.stat().st_size > 1000000:
-        return annotated_mirror
-    out_mp4 = BASE_DIR / "out.mp4"
-    if out_mp4.exists():
-        return out_mp4
-    out_mirror = BASE_DIR / "mini_project-main" / "mini_project-main" / "out.mp4"
-    if out_mirror.exists():
-        return out_mirror
+    for cand in (DATA_DIR / "mock_annotated.mp4", BASE_DIR / "data" / "mock_annotated.mp4", BASE_DIR / "out.mp4"):
+        if cand.exists() and cand.stat().st_size > 1_000_000:
+            return cand
     return None
 
-def run_mock_job(job: dict, params: dict):
+
+# -----------------------------------------------------------------------------
+# Background FIFO Queue Worker (Batch Uploaded Videos)
+# -----------------------------------------------------------------------------
+JOBS: Dict[str, Dict[str, Any]] = {}
+job_queue: queue.Queue = queue.Queue()
+_worker_stop = threading.Event()
+
+
+def _index_mock_crops_from_video(video_path: Path, job_id: str, company_id: str, filename: str) -> None:
+    """Extract genuine human-looking mock crop thumbnails from test/uploaded video for Search."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return
+    indexer = PersonIndexer(source_type="job", source_name=filename, job_id=job_id, interval_secs=0.5, mock_mode=True)
+    try:
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 100
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        for idx, f_pos in enumerate((int(total * 0.12), int(total * 0.45), int(total * 0.78))):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, min(f_pos, max(total - 1, 0)))
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            h, w = frame.shape[:2]
+            dets = mock_detect_people((h, w), idx * 40 + 10, role="hall")
+            boxes = []
+            for k_i, d in enumerate(dets[:4]):
+                x1, y1, x2, y2 = [int(v) for v in d[:4]]
+                boxes.append({
+                    "id": k_i + 1,
+                    "bbox": [x1, y1, x2, y2],
+                    "norm_bbox": [round(x1 / w, 4), round(y1 / h, 4), round(x2 / w, 4), round(y2 / h, 4)],
+                })
+            indexer.maybe_index(frame, boxes, f_pos, fps, round(f_pos / fps, 2), job_id, company_id)
+    finally:
+        cap.release()
+
+
+def _persist_job_alerts_and_samples(job_id: str, company_id: str, filename: str, results: Dict[str, Any], snap_frame: Optional[np.ndarray] = None) -> None:
+    """Mirror batch job START alerts and downsampled occupancy points into unified tables."""
+    snap_name = None
+    if snap_frame is not None:
+        snap_name = f"snap_{company_id}_{uuid.uuid4().hex[:10]}.jpg"
+        try:
+            cv2.imwrite(str(SNAPSHOTS_DIR / snap_name), snap_frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        except Exception:
+            snap_name = None
+
+    for ev in results.get("events", []):
+        if ev.get("state") != "START":
+            continue
+        aname = str(ev.get("alert", ""))
+        u = aname.upper()
+        atype = "fall" if "FALL" in u else ("over_capacity" if "OVER CAPACITY" in u else ("crowd_stalled" if "STALLED" in u else ("running" if "RUNNING" in u else "high_density")))
+        sev = "critical" if atype in ("fall", "over_capacity") else "warning"
+        alert = db_create_alert(
+            company_id=company_id,
+            alert_type=atype,
+            severity=sev,
+            message=f"{aname} at {ev.get('time_s', 0)}s ({filename})",
+            job_id=job_id,
+            source_name=filename,
+            snapshot_path=snap_name,
+            metadata={"time_s": ev.get("time_s"), "peak_density": ev.get("peak_density")},
+        )
+        alert_hub.broadcast_threadsafe(company_id, {"type": "alert", "alert": alert, "summary": get_analytics_summary(company_id)})
+
+    timeline = results.get("timeline") or []
+    gate = results.get("gate") or {}
+    step = max(len(timeline) // 12, 1)
+    for pt in timeline[::step]:
+        db_insert_occupancy_sample(
+            company_id=company_id,
+            job_id=job_id,
+            headcount=int(pt.get("c", 0)),
+            peak_density=float(pt.get("peak", 0.0)),
+            median_speed=pt.get("spd"),
+            gate_in=int(gate.get("in", 0)),
+            gate_out=int(gate.get("out", 0)),
+            gate_inside=int(gate.get("inside", 0)),
+        )
+
+
+def run_mock_job(job: Dict[str, Any], params: Dict[str, Any]) -> None:
     job_id = job["id"]
+    company_id = job.get("company_id", "demo")
     job["status"] = "processing"
     job["message"] = "Detecting & tracking simulated crowd stream..."
-    
+
     total_frames = 531
     fps = 25.0
-    cap_val = params.get("capacity", 500)
-    density_alert_val = params.get("density_alert", 0.66)
-    
-    # Simulate progress over ~6 seconds
-    for step in range(1, 101):
-        time.sleep(0.06)
+    cap_val = int(params.get("capacity", DEFAULT_CAPACITY))
+    density_alert_val = float(params.get("density_alert", DEFAULT_DENSITY_ALERT))
+    role = params.get("role", "hall")
+
+    for step in range(1, 101, 5):
+        if _worker_stop.is_set():
+            return
+        time.sleep(0.05)
         cur_frame = int((step / 100.0) * total_frames)
-        remaining_frames = max(total_frames - cur_frame, 0)
-        eta_s = round(remaining_frames / fps, 1)
-        
-        job["progress"] = step
+        job["progress"] = min(step, 90)
         job["frame"] = cur_frame
         job["total_frames"] = total_frames
         job["fps"] = fps
-        job["eta_s"] = eta_s
-        job["message"] = f"Optical Feature Map: Frame {cur_frame}/{total_frames} (Simulated)"
-    
-    # Encoding phase
+        job["eta_s"] = round(max(total_frames - cur_frame, 0) / fps, 1)
+        job["message"] = f"CrowdAnalyzer Simulated Sweep: Frame {cur_frame}/{total_frames}"
+
     job["status"] = "encoding"
-    job["message"] = "Transcoding stream to web-native H.264 (+faststart)..."
-    time.sleep(0.6)
-    
+    job["progress"] = 94
+    job["message"] = "Preparing web-native H.264 (+faststart) stream..."
+    time.sleep(0.2)
+
     upload_path = Path(job.get("upload_path") or str(BASE_DIR / "test.mp4"))
     final_video = OUTPUTS_DIR / f"{job_id}.mp4"
     alerts_csv = OUTPUTS_DIR / f"{job_id}_alerts.csv"
-    
-    # Use annotated out.mp4 for rich visual telemetry playback in mock mode
+
     mock_source = get_mock_annotated_video()
     if mock_source and mock_source.exists():
         if "mock_annotated" in mock_source.name:
             shutil.copyfile(mock_source, final_video)
         else:
-            success = transcode_to_h264(mock_source, final_video)
-            if not success or not final_video.exists():
+            if not transcode_to_h264(mock_source, final_video):
                 shutil.copyfile(mock_source, final_video)
-    else:
-        success = transcode_to_h264(upload_path, final_video)
-        if not success or not final_video.exists():
-            shutil.copyfile(upload_path, final_video)
-    
-    # Build events list respecting parameters and matching out.mp4 duration
+    elif not transcode_to_h264(upload_path, final_video):
+        shutil.copyfile(upload_path, final_video)
+
     mock_events = [
         {"time_s": 2.40, "alert": "HIGH DENSITY", "state": "START", "peak_density": 2.85, "hotspot_people": 14, "median_speed_bh": 0.82},
         {"time_s": 7.20, "alert": "HIGH DENSITY", "state": "END", "peak_density": 1.95, "hotspot_people": 8, "median_speed_bh": 0.94},
-        {"time_s": 12.80, "alert": "RUNNING / SURGE", "state": "START", "peak_density": 1.45, "hotspot_people": 4, "median_speed_bh": 1.82},
-        {"time_s": 16.90, "alert": "RUNNING / SURGE", "state": "END", "peak_density": 1.15, "hotspot_people": 2, "median_speed_bh": 1.05}
+        {"time_s": 10.60, "alert": "FALL DETECTED (Track ID:3)", "state": "START", "peak_density": 2.10, "hotspot_people": 10, "median_speed_bh": 0.42},
+        {"time_s": 13.80, "alert": "RUNNING / SURGE", "state": "START", "peak_density": 1.65, "hotspot_people": 5, "median_speed_bh": 1.82},
+        {"time_s": 16.90, "alert": "RUNNING / SURGE", "state": "END", "peak_density": 1.15, "hotspot_people": 2, "median_speed_bh": 1.05},
     ]
     if cap_val < 46:
         mock_events.insert(0, {"time_s": 3.10, "alert": f"OVER CAPACITY ({46}/{cap_val})", "state": "START", "peak_density": 2.85, "hotspot_people": 46, "median_speed_bh": 0.88})
         mock_events.append({"time_s": 18.40, "alert": f"OVER CAPACITY cleared ({22}/{cap_val})", "state": "END", "peak_density": 1.80, "hotspot_people": 22, "median_speed_bh": 0.92})
 
-    # Write mock alerts CSV
     with open(alerts_csv, "w", newline="", encoding="utf-8") as f:
         wr = csv.writer(f)
         wr.writerow(["time_s", "alert", "state", "peak_density", "hotspot_people", "median_speed_bh"])
         for ev in mock_events:
             wr.writerow([ev["time_s"], ev["alert"], ev["state"], ev["peak_density"], ev["hotspot_people"], ev["median_speed_bh"]])
-    
-    # Generate realistic dynamic timeline for mock mode spanning full 21.2s out.mp4 duration
-    duration_s = total_frames / fps
-    mock_timeline = generate_fallback_timeline(46, duration_s)
 
-    results = {
+    mock_timeline = generate_fallback_timeline(46, total_frames / fps)
+    gate_stats = {"in": 24, "out": 8, "inside": 16, "net": 16} if role == "gate" else None
+
+    results: Dict[str, Any] = {
         "max_people": 46,
         "peak_density": 2.85,
         "median_speed": 0.88,
@@ -465,32 +396,41 @@ def run_mock_job(job: dict, params: dict):
         "fps": fps,
         "capacity": cap_val,
         "density_alert": density_alert_val,
+        "conf": float(params.get("conf", DEFAULT_CONF)),
+        "role": role,
+        "gate": gate_stats,
         "timeline": mock_timeline,
         "events": mock_events,
         "capacity_events": [],
         "cached": False,
-        "mock": True
+        "mock": True,
     }
-    
+
     summary_file = OUTPUTS_DIR / f"{job_id}_summary.json"
-    try:
-        with open(summary_file, "w", encoding="utf-8") as sf:
-            json.dump(results, sf, indent=2)
-    except Exception:
-        pass
-    
+    summary_file.write_text(json.dumps(results, indent=2), encoding="utf-8")
+
+    # Index mock crops from test/upload video for Person Search
+    _index_mock_crops_from_video(upload_path if upload_path.exists() else (BASE_DIR / "test.mp4"), job_id, company_id, job["filename"])
+
+    # Grab one frame for snapshot evidence
+    cap_s = cv2.VideoCapture(str(final_video))
+    ok_s, snap_frame = cap_s.read()
+    cap_s.release()
+    _persist_job_alerts_and_samples(job_id, company_id, job["filename"], results, snap_frame if ok_s else None)
+
     job["results"] = results
     job["status"] = "done"
     job["progress"] = 100
-    job["message"] = "Processing and H.264 stream readiness complete."
-    
-    db_update_job_done(job_id, results, ACTIVE_MODEL_STR, DEVICE_STR)
+    job["message"] = "Processing complete and H.264 stream ready."
+    db_update_job_done(job_id, company_id, results, ACTIVE_MODEL_STR, DEVICE_STR)
 
-def run_real_job(job: dict, params: dict):
+
+def run_real_job(job: Dict[str, Any], params: Dict[str, Any]) -> None:
     job_id = job["id"]
+    company_id = job.get("company_id", "demo")
     job["status"] = "processing"
-    job["message"] = "Initializing YOLOv8 & ByteTrack pipeline..."
-    
+    job["message"] = "Initializing CrowdAnalyzer (YOLOv8 + ByteTrack + Pose + CLIP)..."
+
     upload_path = Path(job["upload_path"])
     raw_video = OUTPUTS_DIR / f"{job_id}_raw.mp4"
     final_video = OUTPUTS_DIR / f"{job_id}.mp4"
@@ -498,163 +438,266 @@ def run_real_job(job: dict, params: dict):
     summary_file = OUTPUTS_DIR / f"{job_id}_summary.json"
     alerts_csv = OUTPUTS_DIR / f"{job_id}_alerts.csv"
     cap_csv = OUTPUTS_DIR / f"{job_id}_capacity.csv"
-    
-    # Path to crowd_density.py
-    script_path = BASE_DIR / "crowd_density.py"
-    if not script_path.exists():
-        script_path = BASE_DIR / "mini_project-main" / "mini_project-main" / "crowd_density.py"
-    
-    cmd = [
-        sys.executable, str(script_path),
-        "--source", str(upload_path),
-        "--out", str(raw_video),
-        "--progress-file", str(prog_file),
-        "--summary", str(summary_file),
-        "--alert-log", str(alerts_csv),
-        "--capacity-log", str(cap_csv),
-        "--no-show"
-    ]
-    
-    # Effective parameters with server-level defaults
-    effective_cap = params.get("capacity") or DEFAULT_CAPACITY
-    effective_da = params.get("density_alert") or DEFAULT_DENSITY_ALERT
-    effective_conf = params.get("conf") or DEFAULT_CONF
 
-    cmd.extend(["--conf", str(effective_conf)])
-    cmd.extend(["--density-alert", str(effective_da)])
-    cmd.extend(["--capacity", str(effective_cap)])
-    if params.get("imgsz"):
-        cmd.extend(["--imgsz", str(params["imgsz"])])
-        
-    print(f"[PIPELINE LAUNCH] Running: {' '.join(cmd)}")
-    
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    
-    # Polling progress file while process executes
-    while proc.poll() is None:
-        if prog_file.exists():
-            try:
-                with open(prog_file, "r") as pf:
-                    pdata = json.load(pf)
-                    f_no = pdata.get("frame", 0)
-                    total = pdata.get("total", 0)
-                    fps_val = pdata.get("fps", 0.0)
-                    
-                    job["frame"] = f_no
-                    job["total_frames"] = total
-                    job["fps"] = fps_val
-                    
-                    if total > 0:
-                        pct = min(int((f_no / total) * 100), 99)
-                        job["progress"] = pct
-                        rem = max(total - f_no, 0)
-                        job["eta_s"] = round(rem / max(fps_val, 0.1), 1) if fps_val > 0 else 0.0
-                    job["message"] = f"Inference active: Frame {f_no}/{total or '?'} @ {fps_val:.1f} FPS"
-            except Exception:
-                pass
-        time.sleep(0.5)
-        
-    rc = proc.returncode
-    stdout, stderr = proc.communicate()
-    
-    if rc != 0:
-        err_msg = stderr.strip() or stdout.strip() or f"Process failed with exit code {rc}"
-        print(f"[PIPELINE FAILURE] Job {job_id} error: {err_msg}")
-        # Extract actual exception from the end of the traceback
-        lines = [line.strip() for line in err_msg.splitlines() if line.strip()]
-        short_err = lines[-1] if lines else f"Process failed with exit code {rc}"
+    effective_cap = int(params.get("capacity") or DEFAULT_CAPACITY)
+    effective_da = float(params.get("density_alert") or DEFAULT_DENSITY_ALERT)
+    effective_conf = float(params.get("conf") or DEFAULT_CONF)
+    effective_imgsz = int(params.get("imgsz") or DEFAULT_IMGSZ)
+    role = params.get("role", "hall")
+
+    first_frame_snap = None
+    try:
+        cap_probe = cv2.VideoCapture(str(upload_path))
+        total_frames = int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        src_fps = cap_probe.get(cv2.CAP_PROP_FPS) or 25.0
+        cap_probe.release()
+
+        gate_counter = GateCounter.from_config(params.get("counting_line")) if role == "gate" else None
+        fall_detector = FallDetector(sensitivity=float(params.get("fall_sensitivity", 0.60)), frame_interval=4, max_crops_per_frame=4)
+        person_indexer = PersonIndexer(source_type="job", source_name=job["filename"], job_id=job_id, interval_secs=1.0, mock_mode=False)
+
+        analyzer = CrowdAnalyzer(
+            camera_id=job_id,
+            company_id=company_id,
+            role=role,
+            model_name=MODEL_NAME,
+            conf=effective_conf,
+            imgsz=effective_imgsz,
+            density_alert=effective_da,
+            capacity=effective_cap,
+            src_fps=src_fps,
+            gate_counter=gate_counter,
+            fall_detector=fall_detector,
+            person_indexer=person_indexer,
+        )
+
+        orig_pf = analyzer.process_frame
+
+        def _tracked_frame(frame, **kw):
+            nonlocal first_frame_snap
+            out = orig_pf(frame, **kw)
+            if first_frame_snap is None and out.get("annotated_frame") is not None:
+                first_frame_snap = out["annotated_frame"].copy()
+            f_no = out["frame_no"]
+            fps_val = out["fps"]
+            job["frame"] = f_no
+            job["total_frames"] = total_frames
+            job["fps"] = fps_val
+            if total_frames > 0:
+                job["progress"] = min(int((f_no / total_frames) * 88), 87)
+                job["eta_s"] = round(max(total_frames - f_no, 0) / max(fps_val, 0.1), 1)
+            job["message"] = f"Inference active: Frame {f_no}/{total_frames or '?'} @ {fps_val:.1f} FPS"
+            return out
+
+        analyzer.process_frame = _tracked_frame
+        summary = analyzer.process_video(
+            source=str(upload_path),
+            out_path=str(raw_video),
+            alert_log=str(alerts_csv),
+            capacity_log=str(cap_csv),
+            progress_file=str(prog_file),
+            summary_file=str(summary_file),
+            no_show=True,
+        )
+    except Exception as exc:
+        err_msg = str(exc)
+        log.exception("Job %s failed during CrowdAnalyzer execution", job_id)
         job["status"] = "error"
-        job["message"] = f"Inference execution failed: {short_err}"
-        db_update_job_error(job_id, err_msg)
+        job["message"] = f"Inference execution failed: {err_msg}"
+        db_update_job_error(job_id, company_id, err_msg)
         return
-        
-    # Transcode to H.264
+
     job["status"] = "encoding"
-    job["message"] = "Transcoding generated stream to web-compatible H.264..."
-    success = transcode_to_h264(raw_video, final_video)
-    if not success or not final_video.exists():
+    job["progress"] = 92
+    job["message"] = "Transcoding stream to browser-native H.264..."
+    if not transcode_to_h264(raw_video, final_video) or not final_video.exists():
         job["status"] = "error"
         job["message"] = "Video transcoding to browser-compatible H.264 failed."
-        db_update_job_error(job_id, "FFmpeg transcode failed")
+        db_update_job_error(job_id, company_id, "FFmpeg transcode failed")
         return
-        
-    # Remove mp4v intermediate
-    try: raw_video.unlink(missing_ok=True)
-    except Exception: pass
-    
-    # Read summary and alerts
-    summary = {}
-    if summary_file.exists():
-        try:
-            with open(summary_file, "r") as sf:
-                summary = json.load(sf)
-        except Exception:
-            pass
-            
+
+    raw_video.unlink(missing_ok=True)
+
     events = []
     if alerts_csv.exists():
-        try:
-            with open(alerts_csv, "r", encoding="utf-8") as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    events.append({
-                        "time_s": float(row.get("time_s", 0)),
-                        "alert": row.get("alert", ""),
-                        "state": row.get("state", ""),
-                        "peak_density": float(row.get("peak_density", 0)),
-                        "hotspot_people": int(row.get("hotspot_people", 0)),
-                        "median_speed_bh": float(row["median_speed_bh"]) if row.get("median_speed_bh") not in ("", None) else None
-                    })
-        except Exception as e:
-            print(f"[ALERT CSV READ ERROR]: {e}")
-            
-    is_cap_breached = summary.get("max_people", 0) > effective_cap
-    risk = "CRITICAL" if is_cap_breached else summary.get("risk_level", "LOW")
+        with open(alerts_csv, "r", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                events.append({
+                    "time_s": float(row.get("time_s", 0)),
+                    "alert": row.get("alert", ""),
+                    "state": row.get("state", ""),
+                    "peak_density": float(row.get("peak_density", 0)),
+                    "hotspot_people": int(row.get("hotspot_people", 0)),
+                    "median_speed_bh": float(row["median_speed_bh"]) if row.get("median_speed_bh") not in ("", None) else None,
+                })
 
-    results = {
+    results: Dict[str, Any] = {
         "max_people": summary.get("max_people", 0),
         "peak_density": summary.get("peak_density", 0.0),
         "median_speed": summary.get("median_speed"),
-        "risk_level": risk,
+        "risk_level": summary.get("risk_level", "LOW"),
         "total_ids": summary.get("total_ids", 0),
         "timeline": summary.get("timeline", []),
         "events": events,
+        "gate": summary.get("gate"),
         "capacity": effective_cap,
         "density_alert": effective_da,
         "conf": effective_conf,
+        "role": role,
         "capacity_events": [],
         "cached": False,
-        "mock": False
+        "mock": False,
     }
-    
+
+    _persist_job_alerts_and_samples(job_id, company_id, job["filename"], results, first_frame_snap)
+
     job["results"] = results
     job["status"] = "done"
     job["progress"] = 100
     job["message"] = "Pipeline execution complete and video ready."
-    
-    db_update_job_done(job_id, results, ACTIVE_MODEL_STR, DEVICE_STR)
+    db_update_job_done(job_id, company_id, results, ACTIVE_MODEL_STR, DEVICE_STR)
 
-# Start worker thread
-worker_th = threading.Thread(target=background_worker, daemon=True)
-worker_th.start()
+
+def background_worker() -> None:
+    while not _worker_stop.is_set():
+        try:
+            job_item = job_queue.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        try:
+            if job_item is None:
+                break
+            job = JOBS.get(job_item["id"])
+            if not job:
+                job_queue.task_done()
+                continue
+            if job.get("cached"):
+                job["status"] = "done"
+                job["progress"] = 100
+                job_queue.task_done()
+                continue
+            if MOCK_MODE:
+                run_mock_job(job, job_item.get("params", {}))
+            else:
+                run_real_job(job, job_item.get("params", {}))
+            cleanup_old_jobs(keep=8)
+            job_queue.task_done()
+        except Exception as exc:
+            log.exception("Background worker error: %s", exc)
+
 
 # -----------------------------------------------------------------------------
-# FastAPI Application & Endpoints
+# FastAPI App Lifespan & Middleware (Same-Origin + Tunnel CORS)
 # -----------------------------------------------------------------------------
-app = FastAPI(title="Civic Telemetry & Crowd Compression API", version="2.0.0")
 
+async def _watchdog_loop() -> None:
+    while not _worker_stop.is_set():
+        try:
+            camera_manager.check_offline_cameras()
+        except Exception as exc:
+            log.debug("Watchdog check error: %s", exc)
+        await asyncio.sleep(3.0)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    loop = asyncio.get_running_loop()
+    alert_hub.set_event_loop(loop)
+    worker_th = threading.Thread(target=background_worker, daemon=True)
+    worker_th.start()
+    wd_task = asyncio.create_task(_watchdog_loop())
+    try:
+        yield
+    finally:
+        _worker_stop.set()
+        wd_task.cancel()
+        try:
+            job_queue.put_nowait(None)
+        except Exception:
+            pass
+        log.info("CrowdWatch server shutting down cleanly.")
+
+
+app = FastAPI(title="CrowdWatch — Neural Topology Mapping API", version="3.0.0", lifespan=lifespan)
+
+# Strict origin policy: localhost + Cloudflare tunnel HTTPS + optional ALLOWED_ORIGINS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^https://[a-zA-Z0-9-]+\.trycloudflare\.com$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+
+# -----------------------------------------------------------------------------
+# Pydantic Request Schemas
+# -----------------------------------------------------------------------------
+
+class RegisterRequest(BaseModel):
+    company_name: str = Field(..., min_length=2, max_length=80)
+    email: str = Field(..., min_length=5, max_length=120)
+    full_name: str = Field(..., min_length=2, max_length=80)
+    password: str = Field(..., min_length=6, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=120)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class CompanySettingsRequest(BaseModel):
+    name: Optional[str] = None
+    default_capacity: Optional[int] = Field(default=None, ge=1, le=50000)
+    default_density_alert: Optional[float] = Field(default=None, ge=0.1, le=2.0)
+    default_conf: Optional[float] = Field(default=None, ge=0.05, le=0.95)
+    default_fall_sensitivity: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+
+
+class CameraPayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    role: str = Field(default="hall", pattern="^(gate|hall)$")
+    source_type: str = Field(default="webcam", pattern="^(webcam|simulated)$")
+    source_ref: Optional[str] = ""
+    counting_line: Optional[Dict[str, float]] = None
+    capacity: int = Field(default=50, ge=1, le=50000)
+    density_alert: float = Field(default=0.66, ge=0.1, le=2.0)
+    conf: float = Field(default=0.25, ge=0.05, le=0.95)
+    fall_sensitivity: float = Field(default=0.60, ge=0.0, le=1.0)
+
+
+class CameraPatchPayload(BaseModel):
+    name: Optional[str] = None
+    role: Optional[str] = Field(default=None, pattern="^(gate|hall)$")
+    source_type: Optional[str] = Field(default=None, pattern="^(webcam|simulated)$")
+    source_ref: Optional[str] = None
+    counting_line: Optional[Dict[str, float]] = None
+    capacity: Optional[int] = Field(default=None, ge=1, le=50000)
+    density_alert: Optional[float] = Field(default=None, ge=0.1, le=2.0)
+    conf: Optional[float] = Field(default=None, ge=0.05, le=0.95)
+    fall_sensitivity: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+
+
+class SearchRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=250)
+    source_filter: Optional[str] = None
+    top_k: int = Field(default=12, ge=1, le=50)
+
+
+class AlertPatchPayload(BaseModel):
+    status: str = Field(..., pattern="^(new|ack|resolved)$")
+
+
+# -----------------------------------------------------------------------------
+# Public Info & Static Routes
+# -----------------------------------------------------------------------------
+
 @app.get("/api/info")
 def get_info():
-    """Returns runtime model metadata and hardware capabilities."""
+    """Return runtime metadata, device info, and active DATA_DIR status."""
     return {
+        "product": "CrowdWatch",
+        "subtitle": "Neural Topology Mapping",
         "model": ACTIVE_MODEL_STR,
         "imgsz": DEFAULT_IMGSZ,
         "device": DEVICE_STR,
@@ -662,9 +705,307 @@ def get_info():
         "capacity": DEFAULT_CAPACITY,
         "density_alert": DEFAULT_DENSITY_ALERT,
         "conf": DEFAULT_CONF,
+        "data_dir": str(DATA_DIR),
+        "privacy_notice": "Search uses appearance descriptions only, no face recognition.",
         "status": "ONLINE",
-        "api_version": "v2.0-Production"
+        "api_version": "v3.0-CrowdWatch",
     }
+
+
+@app.get("/")
+def serve_landing():
+    p = STATIC_DIR / "index.html"
+    if not p.exists():
+        return JSONResponse({"status": "CrowdWatch UI initializing"}, status_code=404)
+    return FileResponse(str(p))
+
+
+@app.get("/login")
+def serve_login():
+    p = STATIC_DIR / "login.html"
+    if not p.exists():
+        return RedirectFallback(STATIC_DIR / "index.html")
+    return FileResponse(str(p))
+
+
+@app.get("/app")
+def serve_app():
+    p = STATIC_DIR / "app.html"
+    if not p.exists():
+        return RedirectFallback(STATIC_DIR / "index.html")
+    return FileResponse(str(p))
+
+
+def RedirectFallback(path: Path):
+    if path.exists():
+        return FileResponse(str(path))
+    return JSONResponse({"status": "Not found"}, status_code=404)
+
+
+# -----------------------------------------------------------------------------
+# Auth Endpoints
+# -----------------------------------------------------------------------------
+
+@app.post("/api/auth/register")
+def register(payload: RegisterRequest):
+    try:
+        user = db_create_company_and_user(
+            company_name=payload.company_name,
+            email=payload.email,
+            full_name=payload.full_name,
+            password_hash=hash_password(payload.password),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    token = create_access_token(user)
+    company = user.pop("company", None)
+    user.pop("password_hash", None)
+    return {"access_token": token, "token_type": "bearer", "user": user, "company": company}
+
+
+@app.post("/api/auth/login")
+def login(request: Request, payload: LoginRequest):
+    client_ip = request.client.host if request.client else "unknown"
+    t_key = f"{client_ip}:{payload.email.strip().lower()}"
+    login_throttle.check_allowed(t_key)
+
+    user = db_get_user_by_email(payload.email)
+    if not user or not verify_password(payload.password, user.get("password_hash", "")):
+        login_throttle.record_failure(t_key)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+
+    login_throttle.reset(t_key)
+    token = create_access_token(user)
+    company = user.pop("company", None)
+    user.pop("password_hash", None)
+    return {"access_token": token, "token_type": "bearer", "user": user, "company": company}
+
+
+@app.get("/api/auth/me")
+def get_me(claims: Dict[str, Any] = Depends(get_current_claims)):
+    user = db_get_user_by_id(claims["sub"], claims["company_id"])
+    if not user:
+        raise HTTPException(status_code=401, detail="User account no longer active.")
+    return {"user": user, "company": user.get("company")}
+
+
+@app.patch("/api/auth/settings")
+def update_settings(payload: CompanySettingsRequest, claims: Dict[str, Any] = Depends(get_current_claims)):
+    updated = db_update_company_settings(claims["company_id"], payload.model_dump(exclude_none=True))
+    return {"company": updated}
+
+
+# -----------------------------------------------------------------------------
+# Camera CRUD Endpoints (Company-Scoped)
+# -----------------------------------------------------------------------------
+
+@app.get("/api/cameras")
+def list_cameras(claims: Dict[str, Any] = Depends(get_current_claims)):
+    return {"cameras": db_list_cameras(claims["company_id"])}
+
+
+@app.post("/api/cameras")
+def create_camera(payload: CameraPayload, claims: Dict[str, Any] = Depends(get_current_claims)):
+    cam = db_create_camera(claims["company_id"], payload.model_dump())
+    return {"camera": cam}
+
+
+@app.patch("/api/cameras/{camera_id}")
+def update_camera(camera_id: str, payload: CameraPatchPayload, claims: Dict[str, Any] = Depends(get_current_claims)):
+    cam = db_update_camera(camera_id, claims["company_id"], payload.model_dump(exclude_none=True))
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found.")
+    camera_manager.get_or_create_session(cam, mock_mode=MOCK_MODE).refresh_config(cam)
+    return {"camera": cam}
+
+
+@app.delete("/api/cameras/{camera_id}")
+def delete_camera(camera_id: str, claims: Dict[str, Any] = Depends(get_current_claims)):
+    ok = db_delete_camera(camera_id, claims["company_id"])
+    if not ok:
+        raise HTTPException(status_code=404, detail="Camera not found.")
+    camera_manager.drop_session(camera_id)
+    return {"deleted": True, "camera_id": camera_id}
+
+
+# -----------------------------------------------------------------------------
+# Live Camera & Alerts WebSockets (Token Auth + Company-Scoped)
+# -----------------------------------------------------------------------------
+
+@app.websocket("/ws/camera/{camera_id}")
+async def ws_camera_endpoint(
+    websocket: WebSocket,
+    camera_id: str,
+    token: str = Query(default=""),
+    stream: str = Query(default="1"),
+    mode: str = Query(default="auto"),
+):
+    """Bidirectional live analysis WebSocket per camera with latest-frame-only backpressure."""
+    try:
+        claims = decode_token(token)
+    except HTTPException:
+        await websocket.close(code=4401)
+        return
+
+    cam = db_get_camera(camera_id, claims["company_id"])
+    if not cam:
+        await websocket.close(code=4403)
+        return
+
+    await websocket.accept()
+    sess = camera_manager.get_or_create_session(cam, mock_mode=MOCK_MODE)
+
+    # Decide simulated video push loop vs client-pushed JPEG frames
+    run_simulated_stream = (cam.get("source_type") == "simulated") and (mode != "push") and (stream != "0")
+
+    if run_simulated_stream:
+        video_file = resolve_simulated_video(cam.get("source_ref", "test.mp4"))
+        if not video_file:
+            await websocket.send_text(json.dumps({"type": "error", "detail": "Simulated video source not found."}))
+            await websocket.close(code=1011)
+            return
+
+        stop_sim = asyncio.Event()
+
+        async def _recv_controls():
+            try:
+                while not stop_sim.is_set():
+                    txt = await websocket.receive_text()
+                    try:
+                        msg = json.loads(txt)
+                        if msg.get("type") == "refresh":
+                            fresh = db_get_camera(camera_id, claims["company_id"])
+                            if fresh:
+                                sess.refresh_config(fresh)
+                    except Exception:
+                        pass
+            except WebSocketDisconnect:
+                stop_sim.set()
+            except Exception:
+                stop_sim.set()
+
+        recv_task = asyncio.create_task(_recv_controls())
+        cap = cv2.VideoCapture(str(video_file))
+        target_fps = 8.0
+        try:
+            while not stop_sim.is_set():
+                t_start = time.monotonic()
+                ok, frame = cap.read()
+                if not ok:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                h, w = frame.shape[:2]
+                if w > 640:
+                    scale = 640.0 / w
+                    frame = cv2.resize(frame, (640, int(h * scale)), interpolation=cv2.INTER_AREA)
+
+                telemetry = await asyncio.to_thread(sess.process_bgr_frame, frame, 0)
+                ok_enc, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 68])
+                if ok_enc:
+                    telemetry["frame_b64"] = base64.b64encode(buf.tobytes()).decode("ascii")
+                await websocket.send_text(json.dumps(telemetry))
+
+                elapsed = time.monotonic() - t_start
+                await asyncio.sleep(max(0.02, (1.0 / target_fps) - elapsed))
+        except (WebSocketDisconnect, Exception):
+            pass
+        finally:
+            stop_sim.set()
+            recv_task.cancel()
+            cap.release()
+        return
+
+    # Live webcam / push-frame path: latest-frame-only slot
+    stop_evt = asyncio.Event()
+    frame_ready = asyncio.Event()
+
+    async def _processor_loop():
+        while not stop_evt.is_set():
+            await frame_ready.wait()
+            frame_ready.clear()
+            raw_bytes, dropped = sess.pop_latest_bytes()
+            if not raw_bytes:
+                continue
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is None:
+                continue
+            h, w = frame.shape[:2]
+            if w > 800:
+                frame = cv2.resize(frame, (800, int(h * 800.0 / w)), interpolation=cv2.INTER_AREA)
+            telemetry = await asyncio.to_thread(sess.process_bgr_frame, frame, dropped)
+            try:
+                await websocket.send_text(json.dumps(telemetry))
+            except Exception:
+                stop_evt.set()
+                break
+
+    proc_task = asyncio.create_task(_processor_loop())
+    try:
+        while not stop_evt.is_set():
+            data = await websocket.receive()
+            if data.get("type") == "websocket.disconnect":
+                break
+            raw = data.get("bytes")
+            if raw is None and data.get("text"):
+                try:
+                    msg = json.loads(data["text"])
+                    if msg.get("type") == "frame" and msg.get("jpeg_b64"):
+                        b64_part = msg["jpeg_b64"].split(",")[-1]
+                        raw = base64.b64decode(b64_part)
+                    elif msg.get("type") == "refresh":
+                        fresh = db_get_camera(camera_id, claims["company_id"])
+                        if fresh:
+                            sess.refresh_config(fresh)
+                        continue
+                except Exception:
+                    continue
+            if raw:
+                sess.push_latest_bytes(raw)
+                frame_ready.set()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        stop_evt.set()
+        frame_ready.set()
+        proc_task.cancel()
+
+
+@app.websocket("/ws/alerts")
+async def ws_alerts_endpoint(websocket: WebSocket, token: str = Query(default="")):
+    """Per-company real-time alert & KPI push WebSocket."""
+    try:
+        claims = decode_token(token)
+    except HTTPException:
+        await websocket.close(code=4401)
+        return
+
+    company_id = claims["company_id"]
+    await websocket.accept()
+    alert_hub.register(company_id, websocket)
+    try:
+        recent_alerts = db_list_alerts(company_id, limit=25)
+        for a in recent_alerts:
+            a["snapshot_url"] = f"/api/snapshots/{a['id']}" if a.get("snapshot_path") else None
+        await websocket.send_text(json.dumps({
+            "type": "init",
+            "alerts": recent_alerts,
+            "summary": get_analytics_summary(company_id),
+        }))
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        alert_hub.unregister(company_id, websocket)
+
+
+# -----------------------------------------------------------------------------
+# Upload / Sample / Job History Endpoints (Authenticated & Company-Scoped)
+# -----------------------------------------------------------------------------
 
 @app.post("/api/upload")
 async def upload_video(
@@ -673,65 +1014,60 @@ async def upload_video(
     capacity: Optional[int] = Form(None),
     conf: Optional[float] = Form(None),
     imgsz: Optional[int] = Form(None),
-    density_alert: Optional[float] = Form(None)
+    density_alert: Optional[float] = Form(None),
+    role: Optional[str] = Form("hall"),
+    claims: Dict[str, Any] = Depends(get_current_claims),
 ):
-    """Handles video file upload, computes SHA-256 for caching, and queues processing."""
-    ALLOWED_EXTENSIONS = {".mp4", ".mov", ".avi"}
-    filename = video.filename or "stream.mp4"
+    company_id = claims["company_id"]
+    ALLOWED_EXTENSIONS = {".mp4", ".mov", ".avi", ".webm"}
+    filename = Path(video.filename or "stream.mp4").name
     ext = Path(filename).suffix.lower()
-    
     if ext not in ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="Invalid video format. Supported: .mp4, .mov, .avi")
-    
+        raise HTTPException(status_code=400, detail="Invalid video format. Supported: .mp4, .mov, .avi, .webm")
+
     job_id = uuid.uuid4().hex[:12]
     saved_upload = UPLOADS_DIR / f"{job_id}{ext}"
-    
-    # Save uploaded file with 100MB limit check
+
     MAX_BYTES = 100 * 1024 * 1024
     total_bytes = 0
-    with open(saved_upload, "wb") as buffer:
+    with open(saved_upload, "wb") as buf:
         while chunk := await video.read(1024 * 1024):
             total_bytes += len(chunk)
             if total_bytes > MAX_BYTES:
                 saved_upload.unlink(missing_ok=True)
-                raise HTTPException(status_code=413, detail="File payload exceeds 100MB regulatory threshold.")
-            buffer.write(chunk)
-            
+                raise HTTPException(status_code=413, detail="File payload exceeds 100MB upload limit.")
+            buf.write(chunk)
+
+    comp = db_get_company(company_id) or {}
+    eff_cap = capacity or int(comp.get("default_capacity", DEFAULT_CAPACITY))
+    eff_da = density_alert or float(comp.get("default_density_alert", DEFAULT_DENSITY_ALERT))
+    eff_conf = conf or float(comp.get("default_conf", DEFAULT_CONF))
+    eff_role = role if role in ("gate", "hall") else "hall"
+
     raw_hash = compute_sha256(saved_upload)
-    is_custom_thresholds = (capacity is not None and capacity != 500) or (density_alert is not None and density_alert != 0.66) or (conf is not None and conf != 0.15)
-    if is_custom_thresholds:
-        param_tag = f"_cap{capacity or 500}_da{density_alert or 0.66}_conf{conf or 0.15}"
-        sha256_hash = hashlib.sha256((raw_hash + param_tag).encode("utf-8")).hexdigest()
-    else:
-        sha256_hash = raw_hash
-    
-    # Check SHA-256 cache
-    cached_job = db_find_cached_job(sha256_hash)
+    param_tag = f"_co{company_id}_cap{eff_cap}_da{eff_da}_conf{eff_conf}_role{eff_role}"
+    sha256_hash = hashlib.sha256((raw_hash + param_tag).encode("utf-8")).hexdigest()
+
+    cached_job = db_find_cached_job(sha256_hash, company_id)
     if cached_job:
-        print(f"[CACHE HIT] Found matching SHA-256: {sha256_hash[:12]} from Job {cached_job['id']}")
-        # Reuse cached video file (or annotated video if in mock mode)
-        cached_video_src = OUTPUTS_DIR / f"{cached_job['id']}.mp4"
+        cached_video_src = resolve_job_output_file(f"{cached_job['id']}.mp4")
         dest_video = OUTPUTS_DIR / f"{job_id}.mp4"
         mock_source = get_mock_annotated_video() if MOCK_MODE else None
         if mock_source and mock_source.exists():
             shutil.copyfile(mock_source, dest_video)
-        elif cached_video_src.exists():
+        elif cached_video_src:
             shutil.copyfile(cached_video_src, dest_video)
-        
-        # Copy alerts CSV if exists
-        cached_alerts = OUTPUTS_DIR / f"{cached_job['id']}_alerts.csv"
-        if cached_alerts.exists():
+
+        cached_alerts = resolve_job_output_file(f"{cached_job['id']}_alerts.csv")
+        if cached_alerts:
             shutil.copyfile(cached_alerts, OUTPUTS_DIR / f"{job_id}_alerts.csv")
-            
-        # Copy summary JSON if exists
-        cached_summary = OUTPUTS_DIR / f"{cached_job['id']}_summary.json"
+
+        cached_summary = resolve_job_output_file(f"{cached_job['id']}_summary.json")
         cached_timeline = []
-        if cached_summary.exists():
+        if cached_summary:
             shutil.copyfile(cached_summary, OUTPUTS_DIR / f"{job_id}_summary.json")
             try:
-                with open(cached_summary, "r", encoding="utf-8") as csf:
-                    s_data = json.load(csf)
-                    cached_timeline = s_data.get("timeline", [])
+                cached_timeline = json.loads(cached_summary.read_text(encoding="utf-8")).get("timeline", [])
             except Exception:
                 pass
         if not cached_timeline:
@@ -745,39 +1081,47 @@ async def upload_video(
             "total_ids": cached_job.get("total_ids", 0),
             "timeline": cached_timeline,
             "events": cached_job.get("events", []),
+            "capacity": eff_cap,
+            "density_alert": eff_da,
+            "conf": eff_conf,
+            "role": eff_role,
             "capacity_events": [],
             "cached": True,
-            "mock": bool(cached_job.get("mock", 0))
+            "mock": bool(cached_job.get("mock", 0)),
         }
-        
-        created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        now = utc_now_iso()
         job_state = {
             "id": job_id,
+            "company_id": company_id,
             "filename": filename,
             "sha256": sha256_hash,
             "status": "done",
             "progress": 100,
             "frame": 0,
             "total_frames": 0,
-            "fps": 30.0,
+            "fps": 25.0,
             "eta_s": 0.0,
-            "message": "Analysis loaded instantly from verified SHA-256 telemetry cache.",
+            "message": "Loaded instantly from company SHA-256 cache.",
             "cached": True,
             "mock": MOCK_MODE,
-            "created_at": created_at,
-            "finished_at": created_at,
+            "created_at": now,
+            "finished_at": now,
             "upload_path": str(saved_upload),
-            "results": results
+            "results": results,
+            "capacity": eff_cap,
+            "density_alert": eff_da,
+            "conf": eff_conf,
+            "role": eff_role,
         }
         JOBS[job_id] = job_state
         db_insert_job(job_state)
-        db_update_job_done(job_id, results, cached_job["model"] or ACTIVE_MODEL_STR, cached_job["device"] or DEVICE_STR)
+        db_update_job_done(job_id, company_id, results, cached_job.get("model") or ACTIVE_MODEL_STR, cached_job.get("device") or DEVICE_STR)
         return {"job_id": job_id, "cached": True}
-        
-    # New job
-    created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    now = utc_now_iso()
     job_state = {
         "id": job_id,
+        "company_id": company_id,
         "filename": filename,
         "sha256": sha256_hash,
         "status": "queued",
@@ -789,94 +1133,87 @@ async def upload_video(
         "message": "Job queued in processing pipeline...",
         "cached": False,
         "mock": MOCK_MODE,
-        "created_at": created_at,
+        "created_at": now,
         "finished_at": None,
         "upload_path": str(saved_upload),
-        "results": None
+        "results": None,
+        "capacity": eff_cap,
+        "density_alert": eff_da,
+        "conf": eff_conf,
+        "role": eff_role,
     }
     JOBS[job_id] = job_state
     db_insert_job(job_state)
-    
-    params = {}
-    if capacity is not None: params["capacity"] = capacity
-    if conf is not None: params["conf"] = conf
-    if imgsz is not None: params["imgsz"] = imgsz
-    if density_alert is not None: params["density_alert"] = density_alert
-    
-    job_queue.put({"id": job_id, "params": params})
+    job_queue.put({
+        "id": job_id,
+        "params": {"capacity": eff_cap, "conf": eff_conf, "imgsz": imgsz, "density_alert": eff_da, "role": eff_role},
+    })
     return {"job_id": job_id, "cached": False}
+
 
 @app.post("/api/sample")
 async def load_sample_feed(
     request: Request,
     capacity: Optional[int] = None,
     conf: Optional[float] = None,
-    density_alert: Optional[float] = None
+    density_alert: Optional[float] = None,
+    role: Optional[str] = "hall",
+    claims: Dict[str, Any] = Depends(get_current_claims),
 ):
-    """Queues a job using the bundled test.mp4 demonstration video, respecting custom threshold parameters."""
+    company_id = claims["company_id"]
     sample_file = BASE_DIR / "test.mp4"
     if not sample_file.exists():
-        sample_file = BASE_DIR / "mini_project-main" / "mini_project-main" / "test.mp4"
-    
-    if not sample_file.exists():
-        raise HTTPException(status_code=404, detail="Demonstration sample video 'test.mp4' not found in workspace.")
+        raise HTTPException(status_code=404, detail="Sample video 'test.mp4' not found in workspace.")
 
-    # Try reading from form data or JSON if not passed as query params
-    if capacity is None or conf is None or density_alert is None:
-        try:
-            content_type = request.headers.get("content-type", "")
-            if "application/json" in content_type:
-                body = await request.json()
-                if capacity is None and "capacity" in body: capacity = int(body["capacity"])
-                if conf is None and "conf" in body: conf = float(body["conf"])
-                if density_alert is None and "density_alert" in body: density_alert = float(body["density_alert"])
-            elif "form" in content_type:
-                form = await request.form()
-                if capacity is None and "capacity" in form: capacity = int(form["capacity"])
-                if conf is None and "conf" in form: conf = float(form["conf"])
-                if density_alert is None and "density_alert" in form: density_alert = float(form["density_alert"])
-        except Exception:
-            pass
-        
+    try:
+        ct = request.headers.get("content-type", "")
+        if "application/json" in ct:
+            body = await request.json()
+            if capacity is None and "capacity" in body:
+                capacity = int(body["capacity"])
+            if conf is None and "conf" in body:
+                conf = float(body["conf"])
+            if density_alert is None and "density_alert" in body:
+                density_alert = float(body["density_alert"])
+            if "role" in body and body["role"] in ("gate", "hall"):
+                role = body["role"]
+    except Exception:
+        pass
+
+    comp = db_get_company(company_id) or {}
+    eff_cap = capacity or int(comp.get("default_capacity", DEFAULT_CAPACITY))
+    eff_da = density_alert or float(comp.get("default_density_alert", DEFAULT_DENSITY_ALERT))
+    eff_conf = conf or float(comp.get("default_conf", DEFAULT_CONF))
+    eff_role = role if role in ("gate", "hall") else "hall"
+
     job_id = uuid.uuid4().hex[:12]
     saved_upload = UPLOADS_DIR / f"{job_id}.mp4"
     shutil.copyfile(sample_file, saved_upload)
-    
-    # Check if parameters differ from default (capacity=500, conf=0.15, density_alert=0.66)
-    is_custom_thresholds = (capacity is not None and capacity != 500) or (density_alert is not None and density_alert != 0.66) or (conf is not None and conf != 0.15)
-    
-    raw_hash = compute_sha256(saved_upload)
-    if is_custom_thresholds:
-        param_tag = f"_cap{capacity or 500}_da{density_alert or 0.66}_conf{conf or 0.15}"
-        sha256_hash = hashlib.sha256((raw_hash + param_tag).encode("utf-8")).hexdigest()
-    else:
-        sha256_hash = raw_hash
 
-    cached_job = db_find_cached_job(sha256_hash)
-    
+    raw_hash = compute_sha256(saved_upload)
+    param_tag = f"_co{company_id}_cap{eff_cap}_da{eff_da}_conf{eff_conf}_role{eff_role}"
+    sha256_hash = hashlib.sha256((raw_hash + param_tag).encode("utf-8")).hexdigest()
+
+    cached_job = db_find_cached_job(sha256_hash, company_id)
     if cached_job:
-        print(f"[SAMPLE CACHE HIT] Reusing cached sample analysis for SHA-256: {sha256_hash[:12]}")
-        cached_video_src = OUTPUTS_DIR / f"{cached_job['id']}.mp4"
+        cached_video_src = resolve_job_output_file(f"{cached_job['id']}.mp4")
         dest_video = OUTPUTS_DIR / f"{job_id}.mp4"
         mock_source = get_mock_annotated_video() if MOCK_MODE else None
         if mock_source and mock_source.exists():
             shutil.copyfile(mock_source, dest_video)
-        elif cached_video_src.exists():
+        elif cached_video_src:
             shutil.copyfile(cached_video_src, dest_video)
-        
-        cached_alerts = OUTPUTS_DIR / f"{cached_job['id']}_alerts.csv"
-        if cached_alerts.exists():
+
+        cached_alerts = resolve_job_output_file(f"{cached_job['id']}_alerts.csv")
+        if cached_alerts:
             shutil.copyfile(cached_alerts, OUTPUTS_DIR / f"{job_id}_alerts.csv")
-            
-        # Copy summary JSON if exists
-        cached_summary = OUTPUTS_DIR / f"{cached_job['id']}_summary.json"
+
+        cached_summary = resolve_job_output_file(f"{cached_job['id']}_summary.json")
         cached_timeline = []
-        if cached_summary.exists():
+        if cached_summary:
             shutil.copyfile(cached_summary, OUTPUTS_DIR / f"{job_id}_summary.json")
             try:
-                with open(cached_summary, "r", encoding="utf-8") as csf:
-                    s_data = json.load(csf)
-                    cached_timeline = s_data.get("timeline", [])
+                cached_timeline = json.loads(cached_summary.read_text(encoding="utf-8")).get("timeline", [])
             except Exception:
                 pass
         if not cached_timeline:
@@ -890,39 +1227,47 @@ async def load_sample_feed(
             "total_ids": cached_job.get("total_ids", 0),
             "timeline": cached_timeline,
             "events": cached_job.get("events", []),
+            "capacity": eff_cap,
+            "density_alert": eff_da,
+            "conf": eff_conf,
+            "role": eff_role,
             "capacity_events": [],
-            "capacity": capacity or 500,
-            "density_alert": density_alert or 0.66,
             "cached": True,
-            "mock": bool(cached_job.get("mock", 0))
+            "mock": bool(cached_job.get("mock", 0)),
         }
-        created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        now = utc_now_iso()
         job_state = {
             "id": job_id,
+            "company_id": company_id,
             "filename": "test.mp4",
             "sha256": sha256_hash,
             "status": "done",
             "progress": 100,
             "frame": 0,
             "total_frames": 0,
-            "fps": 30.0,
+            "fps": 25.0,
             "eta_s": 0.0,
-            "message": "Demonstration feed loaded from verified telemetry cache.",
+            "message": "Demonstration feed loaded from company telemetry cache.",
             "cached": True,
             "mock": MOCK_MODE,
-            "created_at": created_at,
-            "finished_at": created_at,
+            "created_at": now,
+            "finished_at": now,
             "upload_path": str(saved_upload),
-            "results": results
+            "results": results,
+            "capacity": eff_cap,
+            "density_alert": eff_da,
+            "conf": eff_conf,
+            "role": eff_role,
         }
         JOBS[job_id] = job_state
         db_insert_job(job_state)
-        db_update_job_done(job_id, results, cached_job["model"] or ACTIVE_MODEL_STR, cached_job["device"] or DEVICE_STR)
+        db_update_job_done(job_id, company_id, results, cached_job.get("model") or ACTIVE_MODEL_STR, cached_job.get("device") or DEVICE_STR)
         return {"job_id": job_id, "cached": True}
-        
-    created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    now = utc_now_iso()
     job_state = {
         "id": job_id,
+        "company_id": company_id,
         "filename": "test.mp4",
         "sha256": sha256_hash,
         "status": "queued",
@@ -934,114 +1279,97 @@ async def load_sample_feed(
         "message": "Demonstration feed queued for processing...",
         "cached": False,
         "mock": MOCK_MODE,
-        "created_at": created_at,
+        "created_at": now,
         "finished_at": None,
         "upload_path": str(saved_upload),
-        "results": None
+        "results": None,
+        "capacity": eff_cap,
+        "density_alert": eff_da,
+        "conf": eff_conf,
+        "role": eff_role,
     }
     JOBS[job_id] = job_state
     db_insert_job(job_state)
-    
-    params = {}
-    if capacity is not None: params["capacity"] = capacity
-    if conf is not None: params["conf"] = conf
-    if density_alert is not None: params["density_alert"] = density_alert
-    
-    job_queue.put({"id": job_id, "params": params})
+    job_queue.put({
+        "id": job_id,
+        "params": {"capacity": eff_cap, "conf": eff_conf, "density_alert": eff_da, "role": eff_role},
+    })
     return {"job_id": job_id, "cached": False}
 
+
 @app.get("/api/jobs/{job_id}")
-def get_job_status(job_id: str):
-    """Returns the current execution state, frame coordinates, and progress metrics."""
+def get_job_status(job_id: str, claims: Dict[str, Any] = Depends(get_current_claims)):
+    company_id = claims["company_id"]
     job = JOBS.get(job_id)
-    if not job:
-        # Check SQLite if server restarted
-        with db_lock:
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("SELECT * FROM jobs WHERE id = ?", (job_id,))
-            row = cur.fetchone()
-            conn.close()
-        if not row:
+    if job:
+        if job.get("company_id") != company_id:
             raise HTTPException(status_code=404, detail="Job record not found.")
-        d = dict(row)
         return {
-            "id": d["id"],
-            "status": d["status"],
-            "progress": 100 if d["status"] == "done" else 0,
-            "frame": 0,
-            "total_frames": 0,
-            "eta_s": 0,
-            "message": f"Historical job state: {d['status']}",
-            "cached": True
+            "id": job["id"],
+            "status": job["status"],
+            "progress": job.get("progress", 0),
+            "frame": job.get("frame", 0),
+            "total_frames": job.get("total_frames", 0),
+            "fps": round(job.get("fps", 0.0), 1),
+            "eta_s": job.get("eta_s", 0.0),
+            "message": job.get("message", ""),
+            "cached": job.get("cached", False),
         }
-        
+
+    row = db_get_job(job_id, company_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Job record not found.")
     return {
-        "id": job["id"],
-        "status": job["status"],
-        "progress": job.get("progress", 0),
-        "frame": job.get("frame", 0),
-        "total_frames": job.get("total_frames", 0),
-        "fps": round(job.get("fps", 0.0), 1),
-        "eta_s": job.get("eta_s", 0.0),
-        "message": job.get("message", ""),
-        "cached": job.get("cached", False)
+        "id": row["id"],
+        "status": row["status"],
+        "progress": 100 if row["status"] == "done" else 0,
+        "frame": 0,
+        "total_frames": 0,
+        "eta_s": 0.0,
+        "message": f"Historical job state: {row['status']}",
+        "cached": True,
     }
 
+
 @app.get("/api/jobs/{job_id}/video")
-def get_job_video(job_id: str):
-    """Serves the H.264 processed video with HTTP Range request support for seeking."""
-    video_path = OUTPUTS_DIR / f"{job_id}.mp4"
-    if not video_path.exists():
+def get_job_video(job_id: str, claims: Dict[str, Any] = Depends(get_current_claims)):
+    company_id = claims["company_id"]
+    job = JOBS.get(job_id)
+    if job and job.get("company_id") != company_id:
+        raise HTTPException(status_code=404, detail="Video not found.")
+    if not job and not db_get_job(job_id, company_id):
+        raise HTTPException(status_code=404, detail="Video not found.")
+
+    video_path = resolve_job_output_file(f"{job_id}.mp4")
+    if not video_path:
         raise HTTPException(status_code=404, detail="Processed video stream not yet available.")
-    return FileResponse(
-        path=str(video_path),
-        media_type="video/mp4",
-        headers={"Accept-Ranges": "bytes"}
-    )
+    return FileResponse(path=str(video_path), media_type="video/mp4", headers={"Accept-Ranges": "bytes"})
+
 
 @app.get("/api/jobs/{job_id}/results")
-def get_job_results(job_id: str):
-    """Returns full crowd analytics metrics, telemetry points, and alert incidents."""
+def get_job_results(job_id: str, claims: Dict[str, Any] = Depends(get_current_claims)):
+    company_id = claims["company_id"]
     job = JOBS.get(job_id)
-    if job and job.get("results"):
-        return job["results"]
-        
-    # Check database
-    with db_lock:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM jobs WHERE id = ?", (job_id,))
-        row = cur.fetchone()
-        if not row:
-            conn.close()
+    if job:
+        if job.get("company_id") != company_id:
             raise HTTPException(status_code=404, detail="Results not found.")
-        job_data = dict(row)
-        cur.execute("""
-            SELECT time_s, alert, state, peak_density, hotspot_people, median_speed_bh 
-            FROM alert_events WHERE job_id = ? ORDER BY time_s ASC
-        """, (job_id,))
-        events = [dict(r) for r in cur.fetchall()]
-        conn.close()
-        
-    # Check summary JSON on disk for timeline and total_ids
-    summary_path = OUTPUTS_DIR / f"{job_id}_summary.json"
-    timeline = []
-    total_ids = 0
-    s_data = {}
-    if summary_path.exists():
-        try:
-            with open(summary_path, "r", encoding="utf-8") as sf:
-                s_data = json.load(sf)
-                timeline = s_data.get("timeline", [])
-                total_ids = s_data.get("total_ids", 0)
-        except Exception:
-            pass
+        if job.get("results"):
+            return job["results"]
 
-    if not timeline:
-        timeline = generate_fallback_timeline(job_data.get("max_people") or 46)
-    if not total_ids:
-        total_ids = int((job_data.get("max_people") or 46) * 1.25)
+    job_data = db_get_job(job_id, company_id)
+    if not job_data:
+        raise HTTPException(status_code=404, detail="Results not found.")
+
+    summary_path = resolve_job_output_file(f"{job_id}_summary.json")
+    s_data: Dict[str, Any] = {}
+    if summary_path:
+        try:
+            s_data = json.loads(summary_path.read_text(encoding="utf-8"))
+        except Exception:
+            s_data = {}
+
+    timeline = s_data.get("timeline") or generate_fallback_timeline(job_data.get("max_people") or 46)
+    total_ids = s_data.get("total_ids") or int((job_data.get("max_people") or 46) * 1.25)
 
     return {
         "max_people": job_data.get("max_people", 0),
@@ -1050,54 +1378,143 @@ def get_job_results(job_id: str):
         "risk_level": job_data.get("risk_level", "LOW"),
         "total_ids": total_ids,
         "timeline": timeline,
-        "events": events,
-        "capacity": s_data.get("capacity", DEFAULT_CAPACITY),
-        "density_alert": s_data.get("density_alert", DEFAULT_DENSITY_ALERT),
-        "conf": s_data.get("conf", DEFAULT_CONF),
+        "events": job_data.get("events", []),
+        "gate": s_data.get("gate"),
+        "capacity": s_data.get("capacity", job_data.get("capacity", DEFAULT_CAPACITY)),
+        "density_alert": s_data.get("density_alert", job_data.get("density_alert", DEFAULT_DENSITY_ALERT)),
+        "conf": s_data.get("conf", job_data.get("conf", DEFAULT_CONF)),
         "capacity_events": [],
         "cached": True,
-        "mock": bool(job_data.get("mock", 0))
+        "mock": bool(job_data.get("mock", 0)),
     }
 
+
 @app.get("/api/jobs/{job_id}/alerts.csv")
-def download_alerts_csv(job_id: str):
-    """Downloads the evidentiary alert events CSV file."""
-    csv_path = OUTPUTS_DIR / f"{job_id}_alerts.csv"
-    if not csv_path.exists():
-        # Generate on the fly from DB if missing
-        with db_lock:
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("""
-                SELECT time_s, alert, state, peak_density, hotspot_people, median_speed_bh 
-                FROM alert_events WHERE job_id = ? ORDER BY time_s ASC
-            """, (job_id,))
-            rows = cur.fetchall()
-            conn.close()
+def download_alerts_csv(job_id: str, claims: Dict[str, Any] = Depends(get_current_claims)):
+    company_id = claims["company_id"]
+    job_data = db_get_job(job_id, company_id)
+    if not job_data:
+        raise HTTPException(status_code=404, detail="Job not found.")
+
+    csv_path = resolve_job_output_file(f"{job_id}_alerts.csv")
+    if not csv_path:
+        csv_path = OUTPUTS_DIR / f"{job_id}_alerts.csv"
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             wr = csv.writer(f)
             wr.writerow(["time_s", "alert", "state", "peak_density", "hotspot_people", "median_speed_bh"])
-            for r in rows:
+            for r in job_data.get("events", []):
                 wr.writerow([r["time_s"], r["alert"], r["state"], r["peak_density"], r["hotspot_people"], r["median_speed_bh"]])
-                
-    return FileResponse(
-        path=str(csv_path),
-        media_type="text/csv",
-        filename=f"crowd_telemetry_alerts_{job_id}.csv"
-    )
+
+    return FileResponse(path=str(csv_path), media_type="text/csv", filename=f"crowdwatch_alerts_{job_id}.csv")
+
 
 @app.get("/api/history")
-def get_history():
-    """Returns historical analysis jobs and their detected alert counts."""
-    return db_get_history(limit=10)
+def get_history(claims: Dict[str, Any] = Depends(get_current_claims)):
+    return db_get_history(claims["company_id"], limit=25)
 
-# Serve Front-End
-@app.get("/")
-def serve_index():
-    index_file = STATIC_DIR / "index.html"
-    if not index_file.exists():
-        return JSONResponse({"status": "Static frontend not found at static/index.html"}, status_code=404)
-    return FileResponse(str(index_file))
+
+# -----------------------------------------------------------------------------
+# Person Search, Snapshots, Alerts & Analytics Endpoints (Company-Scoped)
+# -----------------------------------------------------------------------------
+
+@app.post("/api/search")
+def search_people(payload: SearchRequest, claims: Dict[str, Any] = Depends(get_current_claims)):
+    return search_people_by_description(
+        company_id=claims["company_id"],
+        query=payload.query,
+        source_filter=payload.source_filter,
+        top_k=payload.top_k,
+        mock_mode=MOCK_MODE,
+    )
+
+
+@app.get("/api/snapshots/thumb/{thumb_name}")
+def get_thumbnail_image(thumb_name: str, claims: Dict[str, Any] = Depends(get_current_claims)):
+    clean = Path(thumb_name).name
+    if not db_get_snapshot_owner(clean, claims["company_id"]):
+        raise HTTPException(status_code=404, detail="Thumbnail not found or unauthorized.")
+    file_path = THUMBNAILS_DIR / clean
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Thumbnail file missing.")
+    return FileResponse(str(file_path), media_type="image/jpeg")
+
+
+@app.get("/api/snapshots/{alert_id}")
+def get_alert_snapshot(alert_id: str, claims: Dict[str, Any] = Depends(get_current_claims)):
+    alerts = db_list_alerts(claims["company_id"], limit=500)
+    match = next((a for a in alerts if a["id"] == alert_id), None)
+    if not match or not match.get("snapshot_path"):
+        raise HTTPException(status_code=404, detail="Snapshot not found or unauthorized.")
+    snap_path = SNAPSHOTS_DIR / Path(match["snapshot_path"]).name
+    if not snap_path.exists():
+        raise HTTPException(status_code=404, detail="Snapshot image missing on disk.")
+    return FileResponse(str(snap_path), media_type="image/jpeg")
+
+
+@app.get("/api/alerts")
+def list_alerts(
+    alert_type: Optional[str] = None,
+    status: Optional[str] = None,
+    camera_id: Optional[str] = None,
+    limit: int = 100,
+    claims: Dict[str, Any] = Depends(get_current_claims),
+):
+    rows = db_list_alerts(claims["company_id"], alert_type=alert_type, status=status, camera_id=camera_id, limit=limit)
+    for r in rows:
+        r["snapshot_url"] = f"/api/snapshots/{r['id']}" if r.get("snapshot_path") else None
+    return {"alerts": rows}
+
+
+@app.patch("/api/alerts/{alert_id}")
+def patch_alert(alert_id: str, payload: AlertPatchPayload, claims: Dict[str, Any] = Depends(get_current_claims)):
+    updated = db_update_alert_status(alert_id, claims["company_id"], payload.status)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Alert not found.")
+    updated["snapshot_url"] = f"/api/snapshots/{updated['id']}" if updated.get("snapshot_path") else None
+    alert_hub.broadcast_threadsafe(
+        claims["company_id"],
+        {"type": "alert_updated", "alert": updated, "summary": get_analytics_summary(claims["company_id"])},
+    )
+    return {"alert": updated}
+
+
+@app.get("/api/analytics/occupancy")
+def analytics_occupancy(claims: Dict[str, Any] = Depends(get_current_claims)):
+    return {"series": get_occupancy_series(claims["company_id"])}
+
+
+@app.get("/api/analytics/traffic")
+def analytics_traffic(claims: Dict[str, Any] = Depends(get_current_claims)):
+    return {"hourly": get_hourly_traffic(claims["company_id"])}
+
+
+@app.get("/api/analytics/summary")
+def analytics_summary(claims: Dict[str, Any] = Depends(get_current_claims)):
+    return get_analytics_summary(claims["company_id"])
+
+
+@app.get("/api/analytics/summary.csv")
+def analytics_summary_csv(claims: Dict[str, Any] = Depends(get_current_claims)):
+    csv_body = export_analytics_csv(claims["company_id"])
+    return Response(
+        content=csv_body,
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=crowdwatch_analytics_summary.csv"},
+    )
+
+
+@app.get("/api/export")
+def export_company_bundle(claims: Dict[str, Any] = Depends(get_current_claims)):
+    cid = claims["company_id"]
+    return {
+        "exported_at": utc_now_iso(),
+        "company": db_get_company(cid),
+        "cameras": db_list_cameras(cid),
+        "alerts": db_list_alerts(cid, limit=500),
+        "summary": get_analytics_summary(cid),
+        "jobs": db_get_history(cid, limit=50),
+    }
+
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 

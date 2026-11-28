@@ -1,12 +1,24 @@
+# Core Web Server, Auth & Video Utilities
 fastapi>=0.110.0
 uvicorn[standard]>=0.28.0
 python-multipart>=0.0.9
 imageio-ffmpeg>=0.4.9
 opencv-python>=4.8.0
-numpy>=1.24.0
+numpy>=1.24.0,<2.3.0
+Pillow>=10.0.0
+pydantic>=2.5.0
+PyJWT>=2.8.0
+passlib[bcrypt]>=1.7.4
+bcrypt==4.0.1
 
-# Optional dependencies for Real YOLO Inference Mode (Google Colab GPU / CUDA):
-# Uncomment to install for real computer vision execution:
-# ultralytics>=8.2.0
-# torch>=2.0.0
-# torchvision>=0.15.0
+# Real-Time Computer Vision, Fall Pose & Semantic Person Search (Google Colab T4 GPU / CUDA)
+ultralytics>=8.2.0
+lapx>=0.5.5
+mediapipe>=0.10.14
+open_clip_torch>=2.24.0
+faiss-cpu>=1.8.0
+
+# Testing & HTTP/WebSocket Verification
+pytest>=8.0.0
+httpx>=0.27.0
+websockets>=12.0
