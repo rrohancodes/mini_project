@@ -620,6 +620,9 @@ async def _run_ws_alerts_analytics_frontend_checks(
                 pass
 
         al_list = (await client.get("/api/alerts", headers={"Authorization": f"Bearer {tok_a}"})).json().get("alerts", [])
+        # Verify no duplicate active (camera_id, alert_type) alerts created in DB
+        active_keys = [(a.get("camera_id"), a.get("alert_type")) for a in al_list if a.get("status") in ("new", "ack") and a.get("camera_id")]
+        no_dups_ok = len(active_keys) == len(set(active_keys))
         ack_ok = False
         res_ok = False
         if al_list:
@@ -632,8 +635,8 @@ async def _run_ws_alerts_analytics_frontend_checks(
         results.append(CheckResult(
             10,
             "Alerts WS push, ack/resolve, offline",
-            (init_msg.get("type") == "init") and ack_ok and res_ok and offline_seen,
-            f"init={init_msg.get('type')=='init'} live_push={live_alert_seen} ack={ack_ok} resolved={res_ok} offline_alert={offline_seen}",
+            (init_msg.get("type") == "init") and ack_ok and res_ok and offline_seen and no_dups_ok,
+            f"init={init_msg.get('type')=='init'} live_push={live_alert_seen} ack={ack_ok} resolved={res_ok} offline={offline_seen} dedup={no_dups_ok}",
         ))
     finally:
         await alerts_ws.close()
@@ -719,7 +722,7 @@ async def _run_ws_alerts_analytics_frontend_checks(
     if "demo:" not in router_txt:
         issues.append("missing #demo guided demo route")
 
-    # Optional Playwright runtime console check if installed
+    # Optional Playwright OR Chrome/Edge CDP end-to-end 2-stage demo & console/toast audit
     pw_note = "static-checked"
     try:
         import playwright.async_api  # noqa: F401
@@ -734,7 +737,7 @@ async def _run_ws_alerts_analytics_frontend_checks(
             await page.goto(f"{base_url}/", wait_until="networkidle")
             await page.goto(f"{base_url}/login", wait_until="networkidle")
             await page.evaluate(f"localStorage.setItem('cw_jwt_token', '{tok_a}')")
-            for h in ("dashboard", "cameras", "upload", "search", "alerts", "analytics", "settings", "demo"):
+            for h in ("dashboard", "demo", "cameras", "upload", "search", "alerts", "analytics", "settings"):
                 await page.goto(f"{base_url}/app#{h}", wait_until="networkidle")
                 await page.wait_for_timeout(250)
             await browser.close()
@@ -742,7 +745,26 @@ async def _run_ws_alerts_analytics_frontend_checks(
                 issues.append(f"Playwright console errors: {console_errs[:2]}")
             pw_note = f"playwright-checked ({len(console_errs)} console errors)"
     except ImportError:
-        pw_note = "static JS/route check (playwright not installed)"
+        cdp_res = await _run_cdp_browser_audit(base_url, tok_a)
+        if cdp_res is not None:
+            c_errs = cdp_res["console_errors"]
+            excs = cdp_res["exceptions"]
+            net_errs = cdp_res["failed_requests"]
+            toasts = cdp_res["toasts"]
+            max_stack = cdp_res["max_stack"]
+            if c_errs:
+                issues.append(f"console_errors={c_errs[:2]}")
+            if excs:
+                issues.append(f"uncaught_exceptions={excs[:2]}")
+            if net_errs:
+                issues.append(f"failed_requests={net_errs[:2]}")
+            if len(toasts) > 10:
+                issues.append(f"toast_storm={len(toasts)}")
+            if max_stack > 3:
+                issues.append(f"max_visible_toasts={max_stack}>3")
+            pw_note = f"chrome-cdp: exc={len(excs)} console_err={len(c_errs)} net_fail={len(net_errs)} toasts={len(toasts)} max_stack={max_stack}"
+        else:
+            pw_note = "static JS/route check (no playwright/chromium found)"
 
     results.append(CheckResult(
         12,
@@ -750,6 +772,153 @@ async def _run_ws_alerts_analytics_frontend_checks(
         len(issues) == 0,
         f"{pw_note}; issues={issues if issues else 'none'}",
     ))
+
+
+async def _run_cdp_browser_audit(base_url: str, token: str) -> Optional[Dict[str, Any]]:
+    """Drive Chrome/Edge headless over CDP across all routes & 2-stage demo if installed."""
+    candidates = [
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        Path(shutil.which("google-chrome") or ""),
+        Path(shutil.which("chromium") or ""),
+        Path(shutil.which("chromium-browser") or ""),
+    ]
+    browser_exe = next((p for p in candidates if str(p) and p.is_file()), None)
+    if not browser_exe:
+        return None
+
+    cdp_port = _pick_free_port(19240)
+    user_data = Path(tempfile.mkdtemp(prefix="cw_selftest_cdp_"))
+    proc = subprocess.Popen(
+        [
+            str(browser_exe),
+            "--headless=new",
+            f"--remote-debugging-port={cdp_port}",
+            f"--user-data-dir={user_data}",
+            "--no-first-run",
+            "--disable-gpu",
+            "--no-sandbox",
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    console_errors: List[str] = []
+    exceptions: List[str] = []
+    failed_requests: List[str] = []
+    toasts: List[str] = []
+    max_stack = 0
+
+    try:
+        ws_url = None
+        async with httpx.AsyncClient(timeout=5.0) as hc:
+            for _ in range(30):
+                try:
+                    tabs = (await hc.get(f"http://127.0.0.1:{cdp_port}/json/list")).json()
+                    tab = next((t for t in tabs if t.get("type") == "page"), None)
+                    if tab:
+                        ws_url = tab["webSocketDebuggerUrl"]
+                        break
+                except Exception:
+                    await asyncio.sleep(0.2)
+        if not ws_url:
+            return None
+
+        msg_id = 0
+        pending: Dict[int, asyncio.Future] = {}
+        async with websockets.connect(ws_url, max_size=4_000_000) as cdp:
+            async def send(method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                nonlocal msg_id
+                msg_id += 1
+                mid = msg_id
+                fut = asyncio.get_running_loop().create_future()
+                pending[mid] = fut
+                await cdp.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+                return await asyncio.wait_for(fut, timeout=10.0)
+
+            async def reader():
+                async for raw in cdp:
+                    data = json.loads(raw)
+                    if "id" in data and data["id"] in pending:
+                        f = pending.pop(data["id"])
+                        if not f.done():
+                            f.set_result(data)
+                    elif "method" in data:
+                        m = data["method"]
+                        p = data.get("params", {})
+                        if m == "Runtime.consoleAPICalled" and p.get("type") == "error":
+                            args = " ".join(str(a.get("value", a.get("description", ""))) for a in p.get("args", []))
+                            console_errors.append(args)
+                        elif m == "Runtime.exceptionThrown":
+                            ex = p.get("exceptionDetails", {})
+                            exceptions.append(ex.get("exception", {}).get("description", ex.get("text", "Exception")))
+                        elif m == "Network.responseReceived":
+                            resp = p.get("response", {})
+                            if resp.get("status", 200) >= 400:
+                                failed_requests.append(f"HTTP {resp.get('status')} {resp.get('url')}")
+                        elif m == "Network.loadingFailed" and not p.get("canceled"):
+                            failed_requests.append(f"NET {p.get('errorText')}")
+
+            rt = asyncio.create_task(reader())
+            await send("Runtime.enable")
+            await send("Network.enable")
+            await send("Page.enable")
+
+            async def eval_js(expr: str) -> Any:
+                r = await send("Runtime.evaluate", {"expression": expr, "awaitPromise": True, "returnByValue": True})
+                return r.get("result", {}).get("result", {}).get("value")
+
+            await send("Page.navigate", {"url": f"{base_url}/"})
+            await asyncio.sleep(0.5)
+            await send("Page.navigate", {"url": f"{base_url}/login"})
+            await asyncio.sleep(0.5)
+            await eval_js(f"localStorage.setItem('cw_jwt_token', {json.dumps(token)});")
+            await send("Page.navigate", {"url": f"{base_url}/app#demo"})
+            await asyncio.sleep(1.0)
+
+            await eval_js("""
+                window._cwToasts = [];
+                window._cwMaxStack = 0;
+                const stk = document.getElementById('toastStack');
+                if (stk) {
+                  new MutationObserver(() => {
+                    window._cwMaxStack = Math.max(window._cwMaxStack, stk.children.length);
+                    Array.from(stk.children).forEach((el) => {
+                      const t = el.querySelector('.toast-title-txt')?.textContent?.trim();
+                      if (t && !window._cwToasts.includes(t)) window._cwToasts.push(t);
+                    });
+                  }).observe(stk, { childList: true, subtree: true, characterData: true });
+                }
+            """)
+
+            # Stage 1 -> Step 2 -> Step 3 -> Step 4 -> Step 5 + remaining SPA routes
+            for step in range(1, 6):
+                await eval_js(f"document.querySelector('.demo-step-pill[data-step=\"{step}\"]')?.click()")
+                await asyncio.sleep(0.7)
+            for pg in ("dashboard", "cameras", "upload", "search", "alerts", "analytics", "settings"):
+                await eval_js(f"window.location.hash = '#{pg}'")
+                await asyncio.sleep(0.6)
+
+            toasts = await eval_js("window._cwToasts || []") or []
+            max_stack = int(await eval_js("window._cwMaxStack || 0") or 0)
+            rt.cancel()
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=4)
+        except Exception:
+            proc.kill()
+        shutil.rmtree(user_data, ignore_errors=True)
+
+    return {
+        "console_errors": console_errors,
+        "exceptions": exceptions,
+        "failed_requests": failed_requests,
+        "toasts": toasts,
+        "max_stack": max_stack,
+    }
 
 
 def print_audit_table(results: List[CheckResult], mock_mode: bool) -> int:

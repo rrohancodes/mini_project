@@ -181,25 +181,37 @@ export async function mountUpload(container) {
     videoEl.style.display = 'none';
     procBox.style.display = 'block';
 
+    let failStreak = 0;
     pollTimer = setInterval(async () => {
+      if (document.hidden) return;
       try {
         const st = await apiFetch(`/api/jobs/${jobId}`);
+        failStreak = 0;
         document.getElementById('upProcMsg').textContent = st.message || st.status;
         document.getElementById('upProcPct').textContent = `${st.progress || 0}%`;
         document.getElementById('upProcBar').style.width = `${st.progress || 0}%`;
         document.getElementById('upProcMeta').textContent = `FRAME: ${st.frame || 0}/${st.total_frames || '?'} | FPS: ${st.fps || '--'}`;
         if (st.status === 'done') {
           clearInterval(pollTimer);
+          pollTimer = null;
+          showToast('Video analysis complete', '', 'info', { bypassMute: true, dedupeKey: `up_done_${jobId}` });
           loadJobCompleted(jobId, st.cached);
         } else if (st.status === 'error') {
           clearInterval(pollTimer);
-          showToast('Video job failed', st.message, 'critical');
+          pollTimer = null;
+          document.getElementById('upProcMsg').textContent = 'Processing failed';
+          document.getElementById('upProcMeta').textContent = st.message || 'Unknown error';
         }
       } catch (err) {
-        clearInterval(pollTimer);
-        showToast('Polling error', err.message, 'critical');
+        failStreak += 1;
+        document.getElementById('upProcMeta').textContent = `Status check retrying (${failStreak}/3)...`;
+        if (failStreak >= 3) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+          document.getElementById('upProcMeta').textContent = `Polling stopped: ${err.message}`;
+        }
       }
-    }, 900);
+    }, 1000);
   }
 
   async function refreshHistory() {
@@ -234,7 +246,7 @@ export async function mountUpload(container) {
       if (resp.cached) loadJobCompleted(resp.job_id, true);
       else pollJob(resp.job_id);
     } catch (err) {
-      showToast('Sample load failed', err.message, 'critical');
+      showToast('Sample load failed', err.message, 'error');
     }
   });
 
@@ -252,6 +264,7 @@ export async function mountUpload(container) {
     idleBox.style.display = 'none';
     videoEl.style.display = 'none';
     procBox.style.display = 'block';
+    document.getElementById('upProcMeta').textContent = 'Uploading clip...';
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable) {
         const pct = Math.round((ev.loaded / ev.total) * 100);
@@ -260,13 +273,19 @@ export async function mountUpload(container) {
         document.getElementById('upProcBar').style.width = `${pct}%`;
       }
     };
+    xhr.onerror = () => {
+      document.getElementById('upProcMsg').textContent = 'Upload failed';
+      document.getElementById('upProcMeta').textContent = 'Network unreachable during upload.';
+    };
     xhr.onload = () => {
-      const d = JSON.parse(xhr.responseText || '{}');
+      let d = {};
+      try { d = JSON.parse(xhr.responseText || '{}'); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) {
         if (d.cached) loadJobCompleted(d.job_id, true);
         else pollJob(d.job_id);
       } else {
-        showToast('Upload failed', d.detail || `HTTP ${xhr.status}`, 'critical');
+        document.getElementById('upProcMsg').textContent = 'Upload error';
+        document.getElementById('upProcMeta').textContent = d.detail || `HTTP ${xhr.status}`;
       }
     };
     xhr.send(fd);

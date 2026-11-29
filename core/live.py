@@ -58,6 +58,7 @@ from core.search import PersonIndexer
 from crowd_density import CrowdAnalyzer
 
 CAMERA_OFFLINE_SECS = float(os.environ.get("CAMERA_OFFLINE_SECS", "15.0"))
+ALERT_COOLDOWN_SECS = float(os.environ.get("ALERT_COOLDOWN_SECS", "30.0"))
 
 
 def _map_alert_type(alert_name: str) -> str:
@@ -225,6 +226,7 @@ class CameraSession:
         self.last_frame_mono: float = 0.0
         self.last_sample_mono: float = 0.0
         self.last_db_sync_mono: float = 0.0
+        self._last_alert_mono: Dict[str, float] = {}
         self.is_online: bool = False
 
     def refresh_config(self, cam_cfg: Dict[str, Any]) -> None:
@@ -267,10 +269,16 @@ class CameraSession:
         ts_rel = round(self.analyzer.frame_no / max(self.analyzer.src_fps, 1.0), 2)
         res = self.analyzer.process_frame(frame, timestamp_s=ts_rel, draw=False, include_grid=True)
 
-        # Persist START alerts + snapshots and push over /ws/alerts
+        # Persist START alerts + snapshots with per-(camera, type) cooldown + server dedupe
         for ev in res.get("triggered_events", []):
             if ev.get("state") != "START":
                 continue
+            alert_type = ev.get("alert_type") or _map_alert_type(ev.get("alert", ""))
+            last_t = self._last_alert_mono.get(alert_type, -1e9)
+            if (now_mono - last_t) < ALERT_COOLDOWN_SECS:
+                continue
+            self._last_alert_mono[alert_type] = now_mono
+
             snap_name = f"snap_{self.company_id}_{uuid.uuid4().hex[:10]}.jpg"
             snap_file = SNAPSHOTS_DIR / snap_name
             try:
@@ -283,7 +291,6 @@ class CameraSession:
             except Exception:
                 snap_ref = None
 
-            alert_type = ev.get("alert_type") or _map_alert_type(ev.get("alert", ""))
             created = db_create_alert(
                 company_id=self.company_id,
                 alert_type=alert_type,
@@ -294,10 +301,11 @@ class CameraSession:
                 snapshot_path=snap_ref,
                 metadata={"camera_role": self.role, "timestamp_s": ev.get("time_s"), "count": res["count"]},
             )
-            created["snapshot_url"] = f"/api/snapshots/{created['id']}" if snap_ref else None
+            created["snapshot_url"] = f"/api/snapshots/{created['id']}" if created.get("snapshot_path") else None
+            ev_ws_type = "alert_updated" if created.get("deduplicated") else "alert"
             alert_hub.broadcast_threadsafe(
                 self.company_id,
-                {"type": "alert", "alert": created, "summary": get_analytics_summary(self.company_id)},
+                {"type": ev_ws_type, "alert": created, "summary": get_analytics_summary(self.company_id)},
             )
 
         # Persist occupancy & gate sample every ~2 seconds
@@ -412,7 +420,7 @@ class CameraSessionManager:
                 )
                 alert_hub.broadcast_threadsafe(
                     sess.company_id,
-                    {"type": "alert", "alert": alert, "summary": get_analytics_summary(sess.company_id)},
+                    {"type": "alert_updated" if alert.get("deduplicated") else "alert", "alert": alert, "summary": get_analytics_summary(sess.company_id)},
                 )
 
 

@@ -186,8 +186,13 @@ class TestSearchAndMigration(unittest.TestCase):
         self.assertEqual(len(res_b["results"]), 1)
         self.assertEqual(res_b["results"][0]["job_id"], "jb")
 
-        # Snapshot ownership cross-tenant check
-        al_a = db_create_alert(ca, "fall", "critical", "Fall A", snapshot_path="snap_tenant_a.jpg", db_path=db_file)
+        # Snapshot ownership & alert deduplication cross-tenant check
+        al_a = db_create_alert(ca, "fall", "critical", "Fall A", camera_id="camA1", snapshot_path="snap_tenant_a.jpg", db_path=db_file)
+        al_a2 = db_create_alert(ca, "fall", "critical", "Fall A repeat", camera_id="camA1", snapshot_path="snap_tenant_a.jpg", db_path=db_file)
+        self.assertFalse(al_a["deduplicated"])
+        self.assertTrue(al_a2["deduplicated"])
+        self.assertEqual(al_a2["occurrence_count"], 2)
+        self.assertEqual(len(db_list_alerts(ca, db_path=db_file)), 1)
         self.assertTrue(db_get_snapshot_owner("snap_tenant_a.jpg", ca, db_path=db_file))
         self.assertFalse(db_get_snapshot_owner("snap_tenant_a.jpg", cb, db_path=db_file))
         self.assertEqual(len(db_list_alerts(cb, db_path=db_file)), 0)

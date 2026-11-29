@@ -1,7 +1,7 @@
 /**
  * Company Settings & Workspace Management Page (`#settings`).
  */
-import { apiFetch, escapeHtml, showToast, withToken } from '../api.js';
+import { apiFetch, escapeHtml, isNotificationsMuted, setNotificationsMuted, showToast, withToken } from '../api.js';
 import { clearSession, saveSession } from '../auth.js';
 
 export async function mountSettings(container, sharedState) {
@@ -9,6 +9,7 @@ export async function mountSettings(container, sharedState) {
   const comp = me.company || sharedState.company || {};
   const user = me.user || sharedState.user || {};
   const info = sharedState.runtimeInfo || {};
+  const mutedNow = isNotificationsMuted();
 
   container.innerHTML = `
     <div class="cw-fade-in" style="max-width:780px;display:flex;flex-direction:column;gap:20px;">
@@ -56,6 +57,14 @@ export async function mountSettings(container, sharedState) {
           <input id="setFallSlider" type="range" min="0.0" max="1.0" step="0.05" value="${comp.default_fall_sensitivity ?? 0.60}" class="cw-slider"/>
         </div>
 
+        <label style="display:flex;align-items:center;justify-content:space-between;background:var(--bg-inset);padding:12px 14px;border-radius:12px;border:1px solid var(--border-subtle);cursor:pointer;">
+          <div>
+            <strong style="font-size:0.86rem;">Do Not Disturb (Mute alert popups &amp; critical sound)</strong>
+            <div style="font-size:0.75rem;color:var(--text-secondary);">Alerts still record cleanly in the Alerts Feed and header bell badge.</div>
+          </div>
+          <input id="setMuteToggle" type="checkbox" ${mutedNow ? 'checked' : ''} style="width:18px;height:18px;accent-color:var(--orange-primary);"/>
+        </label>
+
         <div style="display:flex;justify-content:flex-end;">
           <button type="submit" class="cw-btn cw-btn-primary">Save Settings</button>
         </div>
@@ -80,6 +89,15 @@ export async function mountSettings(container, sharedState) {
   document.getElementById('setFallSlider')?.addEventListener('input', (e) => {
     document.getElementById('setFallVal').textContent = parseFloat(e.target.value).toFixed(2);
   });
+  document.getElementById('setMuteToggle')?.addEventListener('change', (e) => {
+    setNotificationsMuted(e.target.checked);
+    showToast(
+      e.target.checked ? 'Do Not Disturb enabled' : 'Notifications enabled',
+      '',
+      'info',
+      { bypassMute: true, dedupeKey: e.target.checked ? 'dnd_muted' : 'dnd_enabled' }
+    );
+  });
 
   document.getElementById('setForm')?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -98,9 +116,9 @@ export async function mountSettings(container, sharedState) {
       saveSession({ user, company: updated.company });
       const badge = document.getElementById('companyNameBadge');
       if (badge) badge.textContent = updated.company?.name || 'Workspace';
-      showToast('Company defaults saved.');
+      showToast('Company defaults saved.', '', 'info', { bypassMute: true });
     } catch (err) {
-      showToast('Failed to save settings', err.message, 'critical');
+      showToast('Failed to save settings', err.message, 'error');
     }
   });
 

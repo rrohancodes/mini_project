@@ -110,10 +110,13 @@ export async function mountSearch(container) {
   liveImg.addEventListener('load', drawHighlightBox);
 
   function previewHit(hit) {
+    const metaEl = document.getElementById('psMatchMeta');
+    const detEl = document.getElementById('psSelectionDetails');
+    if (!metaEl || !detEl || !videoEl || !liveImg) return;
     activeHit = hit;
-    placeholder.style.display = 'none';
-    document.getElementById('psMatchMeta').textContent = `${hit.match_score}% match • ${hit.source_name}`;
-    document.getElementById('psSelectionDetails').innerHTML = `
+    if (placeholder) placeholder.style.display = 'none';
+    metaEl.textContent = `${hit.match_score}% match • ${hit.source_name}`;
+    detEl.innerHTML = `
       <div><strong>Source:</strong> ${escapeHtml(hit.source_name)} (${escapeHtml(hit.source_type)})</div>
       <div><strong>Timestamp:</strong> ${hit.source_type === 'job' ? formatUtcTime(hit.timestamp_s) : formatUtcTime(hit.wall_time)} • Track ID: ${hit.track_id}</div>
     `;
@@ -151,6 +154,7 @@ export async function mountSearch(container) {
         method: 'POST',
         body: JSON.stringify({ query: q, source_filter: sourceFilter || null, top_k: 12 }),
       });
+      if (!grid.isConnected) return;
       const hits = resp.results || [];
       if (hits.length === 0) {
         grid.innerHTML = '<div class="cw-card" style="grid-column:1/-1;padding:30px;text-align:center;color:var(--text-secondary);">No matching appearance crops indexed yet. Stream a camera or process a video first.</div>';
@@ -181,7 +185,7 @@ export async function mountSearch(container) {
       });
       previewHit(hits[0]);
     } catch (err) {
-      showToast('Search error', err.message, 'critical');
+      showToast('Search error', err.message, 'error');
       grid.innerHTML = `<div class="cw-card" style="grid-column:1/-1;padding:24px;color:#FCA5A5;">${escapeHtml(err.message)}</div>`;
     }
   }

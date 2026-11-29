@@ -121,7 +121,7 @@ export async function mountAnalytics(container) {
 
   document.getElementById('anExportCsvBtn')?.addEventListener('click', () => {
     window.open(withToken('/api/analytics/summary.csv'), '_blank');
-    showToast('Analytics CSV export initiated.');
+    showToast('Analytics CSV export initiated.', '', 'info', { bypassMute: true });
   });
 
   return () => {

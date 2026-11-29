@@ -129,10 +129,10 @@ export async function mountDemo(container, sharedState) {
       try {
         const res = await apiFetch('/api/demo/load', { method: 'POST' });
         demoStatus = res.status;
-        showToast('Demo footage cameras registered.');
+        showToast('Demo footage cameras registered.', '', 'info', { bypassMute: true });
         renderFrame();
       } catch (err) {
-        showToast('Failed to load demo footage', err.message, 'critical');
+        showToast('Failed to load demo footage', err.message, 'error');
       }
     });
 
@@ -145,30 +145,45 @@ export async function mountDemo(container, sharedState) {
           body: JSON.stringify({ reanalyze, hall_capacity: demoStatus?.hall_camera?.capacity || 12 }),
         });
         if (pollTimer) clearInterval(pollTimer);
+        let failStreak = 0;
         pollTimer = setInterval(async () => {
-          const st = await apiFetch('/api/demo/status');
-          demoStatus = st;
-          const p = st.preanalyze || {};
-          const avg = Math.round(((p.gate_pct || 0) + (p.hall_pct || 0)) / 2);
-          const bar = document.getElementById('demoPrepBar');
-          const pctEl = document.getElementById('demoPrepPct');
-          const msgEl = document.getElementById('demoPrepMsg');
-          if (bar) bar.style.width = `${avg}%`;
-          if (pctEl) pctEl.textContent = `${avg}%`;
-          if (msgEl) msgEl.textContent = `Gate ${p.gate_pct || 0}% · Hall ${p.hall_pct || 0}%`;
-          if (p.status === 'done') {
-            clearInterval(pollTimer);
-            pollTimer = null;
-            showToast('Demo footage pre-analyzed & cached for instant replay!');
-            renderFrame();
-          } else if (p.status === 'error') {
-            clearInterval(pollTimer);
-            pollTimer = null;
-            showToast('Pre-analysis error', p.error || 'Unknown failure', 'critical');
+          if (document.hidden) return;
+          try {
+            const st = await apiFetch('/api/demo/status');
+            failStreak = 0;
+            demoStatus = st;
+            const p = st.preanalyze || {};
+            const avg = Math.round(((p.gate_pct || 0) + (p.hall_pct || 0)) / 2);
+            const bar = document.getElementById('demoPrepBar');
+            const pctEl = document.getElementById('demoPrepPct');
+            const msgEl = document.getElementById('demoPrepMsg');
+            if (bar) bar.style.width = `${avg}%`;
+            if (pctEl) pctEl.textContent = `${avg}%`;
+            if (msgEl) msgEl.textContent = `Gate ${p.gate_pct || 0}% · Hall ${p.hall_pct || 0}%`;
+            if (p.status === 'done') {
+              clearInterval(pollTimer);
+              pollTimer = null;
+              showToast('Demo footage cached for instant replay!', '', 'info', { bypassMute: true });
+              renderFrame();
+            } else if (p.status === 'error') {
+              clearInterval(pollTimer);
+              pollTimer = null;
+              if (msgEl) msgEl.textContent = `Pre-analysis error: ${p.error || 'Unknown failure'}`;
+            }
+          } catch (pollErr) {
+            failStreak += 1;
+            const msgEl = document.getElementById('demoPrepMsg');
+            if (msgEl) msgEl.textContent = `Status check retrying (${failStreak}/3)...`;
+            if (failStreak >= 3) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+              if (msgEl) msgEl.textContent = `Polling paused: ${pollErr.message}`;
+            }
           }
-        }, 700);
+        }, 900);
       } catch (err) {
-        showToast('Pre-analysis request failed', err.message, 'critical');
+        const msgEl = document.getElementById('demoPrepMsg');
+        if (msgEl) msgEl.textContent = `Pre-analysis request failed: ${err.message}`;
       }
     }
 
@@ -188,9 +203,11 @@ export async function mountDemo(container, sharedState) {
 
   // --- STEP 1: LIVE CAMERA PROOF ---
   async function renderStage1LiveCamera(body) {
+    let disposed = false;
     let proofCamId = null;
     try {
       const camRes = await apiFetch('/api/cameras');
+      if (disposed || !body.isConnected) return () => { disposed = true; };
       const cams = camRes.cameras || [];
       let liveCam = cams.find((c) => c.source_type === 'webcam' && c.name === 'Live Camera Proof') || cams.find((c) => c.source_type === 'webcam');
       if (!liveCam) {
@@ -330,10 +347,13 @@ export async function mountDemo(container, sharedState) {
     const isGate = role === 'gate';
     const title = isGate ? 'Stage 2A: Gate Footage Counting (Range + Synchronized Canvas)' : 'Stage 2B: Hall Footage Density & Fall Detection';
     let cachedReplay = null;
-    try {
-      cachedReplay = await apiFetch(`/api/demo/overlays/${role}`);
-    } catch {
-      cachedReplay = null;
+    const isCached = Boolean(isGate ? demoStatus?.gate_cached : demoStatus?.hall_cached);
+    if (isCached) {
+      try {
+        cachedReplay = await apiFetch(`/api/demo/overlays/${role}`);
+      } catch {
+        cachedReplay = null;
+      }
     }
 
     body.innerHTML = `
@@ -545,9 +565,13 @@ export async function mountDemo(container, sharedState) {
     vidEl.addEventListener('seeked', drawBox);
     imgEl.addEventListener('load', drawBox);
 
+    let disposed = false;
     function jumpHit(hit) {
+      if (disposed || !body.isConnected) return;
+      const titleEl = document.getElementById('s4PrevTitle');
+      if (!titleEl || !vidEl || !imgEl) return;
       activeHit = hit;
-      document.getElementById('s4PrevTitle').textContent = `${hit.source_name} · ${formatUtcTime(hit.timestamp_s)} (${hit.match_score}% match score)`;
+      titleEl.textContent = `${hit.source_name} · ${formatUtcTime(hit.timestamp_s)} (${hit.match_score}% match score)`;
       if (hit.video_url) {
         imgEl.style.display = 'none';
         vidEl.style.display = 'block';
@@ -562,7 +586,9 @@ export async function mountDemo(container, sharedState) {
 
     async function doSearch(q) {
       const box = document.getElementById('s4Results');
+      if (!box || disposed || !body.isConnected) return;
       const res = await apiFetch('/api/search', { method: 'POST', body: JSON.stringify({ query: q, top_k: 6 }) });
+      if (disposed || !body.isConnected || !box.isConnected) return;
       const hits = res.results || [];
       if (!hits.length) {
         box.innerHTML = '<div style="grid-column:1/-1;color:var(--text-secondary);font-size:0.84rem;">No indexed person crops yet. Click Pre-analyze footage above first.</div>';
@@ -584,16 +610,17 @@ export async function mountDemo(container, sharedState) {
 
     document.getElementById('s4Form')?.addEventListener('submit', (e) => {
       e.preventDefault();
-      doSearch(document.getElementById('s4Input').value.trim() || 'man in red hoodie');
+      doSearch(document.getElementById('s4Input')?.value.trim() || 'man in red hoodie');
     });
     document.querySelectorAll('.s4-preset').forEach((p) => {
       p.addEventListener('click', () => {
-        document.getElementById('s4Input').value = p.dataset.q;
+        const inp = document.getElementById('s4Input');
+        if (inp) inp.value = p.dataset.q;
         doSearch(p.dataset.q);
       });
     });
     await doSearch('man in red hoodie');
-    return () => {};
+    return () => { disposed = true; };
   }
 
   // --- STEP 5: ALERTS & ANALYTICS ---
@@ -602,6 +629,7 @@ export async function mountDemo(container, sharedState) {
       apiFetch('/api/alerts?status=all&limit=10'),
       apiFetch('/api/analytics/summary'),
     ]);
+    if (!body.isConnected) return () => {};
     const alerts = alRes.alerts || [];
     body.innerHTML = `
       <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:18px;align-items:start;">
@@ -638,7 +666,7 @@ export async function mountDemo(container, sharedState) {
     body.querySelectorAll('.s5-ack').forEach((b) => {
       b.addEventListener('click', async () => {
         await apiFetch(`/api/alerts/${b.dataset.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'ack' }) });
-        showToast('Alert acknowledged');
+        showToast('Alert acknowledged', '', 'info', { bypassMute: true });
         renderStage5AlertsAnalytics(body);
       });
     });

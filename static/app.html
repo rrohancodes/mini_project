@@ -31,11 +31,14 @@
         <input id="globalSearchInput" type="search" class="cw-input" style="border-radius:999px;padding:9px 18px;font-size:0.85rem;background:var(--bg-panel);" placeholder="Search anything (e.g. man in red hoodie)..."/>
       </form>
 
-      <div style="display:flex;align-items:center;gap:12px;">
+      <div style="display:flex;align-items:center;gap:10px;">
         <span id="serverStatusPill" class="cw-badge badge-ok" title="Backend engine connection status">ONLINE</span>
+        <button id="dndToggleBtn" class="cw-pill" style="padding:6px 11px;font-size:0.74rem;" title="Mute notification popups &amp; alert sound">
+          <span id="dndLabel">Alerts On</span>
+        </button>
         <button id="topbarBellBtn" class="nav-rail-btn" style="width:38px;height:38px;background:var(--bg-panel);" title="View Alerts">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8a6 6 0 00-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 01-3.46 0"/></svg>
-          <span id="bellUnreadDot" style="display:none;position:absolute;top:7px;right:8px;width:8px;height:8px;border-radius:50%;background:var(--orange-primary);"></span>
+          <span id="bellUnreadBadge" style="display:none;position:absolute;top:-3px;right:-4px;min-width:17px;height:17px;padding:0 4px;border-radius:999px;background:var(--orange-primary);color:#fff;font-size:0.65rem;font-weight:800;line-height:17px;text-align:center;">0</span>
         </button>
         <div id="userCompanyPill" class="cw-badge badge-neutral" style="padding:5px 12px;gap:8px;cursor:pointer;" title="Settings">
           <span id="userAvatarInitial" style="width:22px;height:22px;border-radius:50%;background:var(--orange-primary);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:0.72rem;">D</span>
@@ -74,8 +77,13 @@
     </aside>
 
     <!-- Main Routed Content -->
-    <main id="pageContainer" class="app-main">
-      <div class="cw-card" style="padding:36px;text-align:center;color:var(--text-secondary);">Loading workspace...</div>
+    <main class="app-main">
+      <div id="globalOfflineBanner" class="cw-card" style="display:none;margin-bottom:16px;padding:10px 16px;background:var(--red-soft);border-color:rgba(239,68,68,0.45);color:#FCA5A5;align-items:center;justify-content:space-between;gap:12px;font-size:0.86rem;">
+        <span id="globalOfflineText">Server unreachable. Check Colab runtime or Cloudflare tunnel — retrying automatically.</span>
+      </div>
+      <div id="pageContainer">
+        <div class="cw-card" style="padding:36px;text-align:center;color:var(--text-secondary);">Loading workspace...</div>
+      </div>
     </main>
   </div>
 

@@ -176,7 +176,7 @@ export async function mountCameras(container) {
     document.querySelectorAll('.del-cam-btn').forEach((btn) => {
       btn.addEventListener('click', async () => {
         await apiFetch(`/api/cameras/${btn.dataset.id}`, { method: 'DELETE' });
-        showToast('Camera removed');
+        showToast('Camera removed', '', 'info', { bypassMute: true });
         selectedId = null;
         await refreshData();
         draft = makeDraft(cameras[0]);
@@ -278,14 +278,14 @@ export async function mountCameras(container) {
       try {
         if (draft.id) {
           await apiFetch(`/api/cameras/${draft.id}`, { method: 'PATCH', body: JSON.stringify(payload) });
-          showToast('Camera configuration updated!');
+          showToast('Camera configuration updated!', '', 'info', { bypassMute: true });
         } else {
           await apiFetch('/api/cameras', { method: 'POST', body: JSON.stringify(payload) });
-          showToast('New camera saved!');
+          showToast('New camera saved!', '', 'info', { bypassMute: true });
         }
         window.location.hash = '#dashboard';
       } catch (err) {
-        showToast('Save failed', err.message, 'critical');
+        showToast('Save failed', err.message, 'error');
       }
     });
   }

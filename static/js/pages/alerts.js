@@ -52,6 +52,7 @@ export async function mountAlerts(container, sharedState) {
     try {
       const qs = new URLSearchParams({ alert_type: typeFilter, status: statusFilter });
       const res = await apiFetch('/api/alerts?' + qs.toString());
+      if (!box.isConnected) return;
       const rows = res.alerts || [];
       if (!rows.length) {
         box.innerHTML = `<div class="cw-card" style="padding:32px;text-align:center;color:var(--text-secondary);">No ${escapeHtml(statusFilter)} alerts found matching your filters.</div>`;
@@ -60,6 +61,8 @@ export async function mountAlerts(container, sharedState) {
 
       box.innerHTML = rows.map((a) => {
         const sevCls = a.severity === 'critical' ? 'badge-crit' : a.severity === 'warning' ? 'badge-warn' : 'badge-neutral';
+        const occCount = Number(a.occurrence_count || 1);
+        const occBadge = occCount > 1 ? `<span class="cw-badge badge-neutral">&times;${occCount}</span>` : '';
         return `
           <div class="cw-card" style="padding:14px 18px;display:grid;grid-template-columns:160px 1fr auto;gap:16px;align-items:center;">
             <div style="aspect-ratio:16/10;background:#111212;border-radius:12px;overflow:hidden;cursor:${a.snapshot_url ? 'pointer' : 'default'};" class="al-thumb" data-url="${escapeHtml(a.snapshot_url || '')}" data-title="${escapeHtml(a.message)}">
@@ -71,10 +74,11 @@ export async function mountAlerts(container, sharedState) {
             <div style="min-width:0;">
               <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
                 <span class="cw-badge ${sevCls}" style="text-transform:uppercase;">${escapeHtml(a.alert_type.replace('_', ' '))}</span>
+                ${occBadge}
                 <strong style="font-size:1.02rem;color:#fff;">${escapeHtml(a.message)}</strong>
               </div>
               <div style="font-size:0.82rem;color:var(--text-secondary);">
-                Source: ${escapeHtml(a.source_name || a.camera_id || a.job_id || 'System')} &bull; ${formatUtcTime(a.created_at)} &bull; Status: <strong>${escapeHtml(a.status)}</strong>
+                Source: ${escapeHtml(a.source_name || a.camera_id || a.job_id || 'System')} &bull; Last seen: ${formatUtcTime(a.last_seen_at || a.created_at)} &bull; Status: <strong>${escapeHtml(a.status)}</strong>
               </div>
             </div>
 
@@ -93,10 +97,10 @@ export async function mountAlerts(container, sharedState) {
               method: 'PATCH',
               body: JSON.stringify({ status: btn.dataset.st }),
             });
-            showToast(`Alert marked ${btn.dataset.st}`);
+            showToast(`Alert marked ${btn.dataset.st}`, '', 'info', { bypassMute: true });
             loadAlerts();
           } catch (err) {
-            showToast('Update failed', err.message, 'critical');
+            showToast('Update failed', err.message, 'error');
           }
         });
       });

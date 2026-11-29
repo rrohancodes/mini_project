@@ -141,6 +141,8 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 status TEXT NOT NULL DEFAULT 'new',
                 snapshot_path TEXT,
                 metadata_json TEXT DEFAULT '{}',
+                occurrence_count INTEGER DEFAULT 1,
+                last_seen_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT,
                 FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE
@@ -202,6 +204,13 @@ def init_db(db_path: Optional[Path] = None) -> None:
         ae_cols = _table_columns(cur, "alert_events")
         if "company_id" not in ae_cols:
             cur.execute("ALTER TABLE alert_events ADD COLUMN company_id TEXT DEFAULT 'demo'")
+
+        al_cols = _table_columns(cur, "alerts")
+        if "occurrence_count" not in al_cols:
+            cur.execute("ALTER TABLE alerts ADD COLUMN occurrence_count INTEGER DEFAULT 1")
+        if "last_seen_at" not in al_cols:
+            cur.execute("ALTER TABLE alerts ADD COLUMN last_seen_at TEXT")
+            cur.execute("UPDATE alerts SET last_seen_at = created_at WHERE last_seen_at IS NULL")
 
         # Ensure `demo` company exists FIRST before backfilling legacy rows
         now = utc_now_iso()
@@ -688,14 +697,57 @@ def db_create_alert(
     metadata: Optional[Dict[str, Any]] = None,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    alert_id = uuid.uuid4().hex[:12]
+    """Insert a new alert OR deduplicate against an existing active (`new`/`ack`) alert.
+
+    When an active alert of the same `(company_id, camera_id/job_id, alert_type)` already
+    exists, increments `occurrence_count` and updates `last_seen_at` / `message` / `metadata_json`
+    instead of inserting duplicate rows, setting `deduplicated=True` on the returned dict.
+    """
     now = utc_now_iso()
     with db_lock:
         conn = get_db_connection(db_path)
+        existing = None
+        if camera_id:
+            existing = conn.execute(
+                """
+                SELECT * FROM alerts
+                WHERE company_id = ? AND camera_id = ? AND alert_type = ? AND status IN ('new', 'ack')
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (company_id, camera_id, alert_type),
+            ).fetchone()
+        elif job_id:
+            existing = conn.execute(
+                """
+                SELECT * FROM alerts
+                WHERE company_id = ? AND job_id = ? AND alert_type = ? AND status IN ('new', 'ack')
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (company_id, job_id, alert_type),
+            ).fetchone()
+
+        if existing:
+            aid = existing["id"]
+            new_count = int(existing["occurrence_count"] or 1) + 1
+            conn.execute(
+                """
+                UPDATE alerts
+                SET occurrence_count = ?, last_seen_at = ?, updated_at = ?, message = ?, metadata_json = ?
+                WHERE id = ?
+                """,
+                (new_count, now, now, message, json.dumps(metadata or {}), aid),
+            )
+            conn.commit()
+            row = dict(conn.execute("SELECT * FROM alerts WHERE id = ?", (aid,)).fetchone())
+            conn.close()
+            row["deduplicated"] = True
+            return row
+
+        alert_id = uuid.uuid4().hex[:12]
         conn.execute(
             """
-            INSERT INTO alerts (id, company_id, camera_id, job_id, source_name, alert_type, severity, message, status, snapshot_path, metadata_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?)
+            INSERT INTO alerts (id, company_id, camera_id, job_id, source_name, alert_type, severity, message, status, snapshot_path, metadata_json, occurrence_count, last_seen_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, 1, ?, ?, ?)
             """,
             (
                 alert_id,
@@ -710,11 +762,13 @@ def db_create_alert(
                 json.dumps(metadata or {}),
                 now,
                 now,
+                now,
             ),
         )
         conn.commit()
         row = dict(conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone())
         conn.close()
+        row["deduplicated"] = False
         return row
 
 

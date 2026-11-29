@@ -305,7 +305,8 @@ def _persist_job_alerts_and_samples(
             snapshot_path=snap_name,
             metadata={"time_s": ev.get("time_s"), "peak_density": ev.get("peak_density")},
         )
-        alert_hub.broadcast_threadsafe(company_id, {"type": "alert", "alert": alert, "summary": get_analytics_summary(company_id)})
+        ev_ws_type = "alert_updated" if alert.get("deduplicated") else "alert"
+        alert_hub.broadcast_threadsafe(company_id, {"type": ev_ws_type, "alert": alert, "summary": get_analytics_summary(company_id)})
 
     timeline = results.get("timeline") or []
     gate = results.get("gate") or {}

@@ -131,10 +131,10 @@ export async function mountDashboard(container, sharedState) {
     e.target.disabled = true;
     try {
       await apiFetch('/api/demo/load', { method: 'POST' });
-      showToast('Stage 2 demo cameras (Main Gate & Main Hall) ready!');
+      showToast('Stage 2 demo cameras ready!', '', 'info', { bypassMute: true });
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     } catch (err) {
-      showToast('Load demo failed', err.message, 'critical');
+      showToast('Load demo failed', err.message, 'error');
       e.target.disabled = false;
     }
   });
@@ -143,10 +143,10 @@ export async function mountDashboard(container, sharedState) {
     e.target.disabled = true;
     try {
       await apiFetch('/api/demo/load', { method: 'POST' });
-      showToast('Simulated Gate & Hall cameras created!');
+      showToast('Simulated Gate & Hall cameras created!', '', 'info', { bypassMute: true });
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     } catch (err) {
-      showToast('Failed to seed cameras', err.message, 'critical');
+      showToast('Failed to seed cameras', err.message, 'error');
       e.target.disabled = false;
     }
   });

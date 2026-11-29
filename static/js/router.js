@@ -1,7 +1,7 @@
 /**
  * CrowdWatch SPA Router, Global Alert WebSocket Listener & Shell Controller.
  */
-import { apiFetch, showToast } from './api.js';
+import { apiFetch, isNotificationsMuted, setNotificationsMuted, setServerOfflineBanner, showToast } from './api.js';
 import { getSessionMeta, requireAuthOrRedirect, saveSession } from './auth.js';
 import { AlertsWSClient } from './ws.js';
 
@@ -42,10 +42,13 @@ const ROUTE_TITLES = {
 
 const pageContainer = document.getElementById('pageContainer');
 const serverStatusPill = document.getElementById('serverStatusPill');
-const bellUnreadDot = document.getElementById('bellUnreadDot');
+const bellUnreadBadge = document.getElementById('bellUnreadBadge');
 const companyNameBadge = document.getElementById('companyNameBadge');
 const userAvatarInitial = document.getElementById('userAvatarInitial');
+const dndToggleBtn = document.getElementById('dndToggleBtn');
+const dndLabel = document.getElementById('dndLabel');
 
+const shownAlertIds = new Set();
 let activeCleanup = null;
 let sharedState = {
   runtimeInfo: { mock: false, device: 'Detecting...' },
@@ -53,8 +56,14 @@ let sharedState = {
   user: {},
   latestAlerts: [],
   latestSummary: null,
-  onAlertsEvent: null, // active page listener
+  onAlertsEvent: null,
 };
+
+function updateMuteUI() {
+  const muted = isNotificationsMuted();
+  if (dndToggleBtn) dndToggleBtn.classList.toggle('active', muted);
+  if (dndLabel) dndLabel.textContent = muted ? 'Muted (DND)' : 'Alerts On';
+}
 
 function updateHeaderUserUI() {
   const cname = sharedState.company?.name || 'Workspace';
@@ -63,15 +72,27 @@ function updateHeaderUserUI() {
   if (userAvatarInitial) userAvatarInitial.textContent = uname.trim().charAt(0).toUpperCase() || 'C';
 }
 
+function updateUnreadBadge() {
+  if (!bellUnreadBadge) return;
+  const unread = sharedState.latestAlerts.filter((a) => a.status === 'new').length;
+  if (unread > 0) {
+    bellUnreadBadge.textContent = unread > 99 ? '99+' : String(unread);
+    bellUnreadBadge.style.display = 'inline-block';
+  } else {
+    bellUnreadBadge.style.display = 'none';
+  }
+}
+
 async function hydrateAppShell() {
   const cached = getSessionMeta();
   sharedState.company = cached.company || {};
   sharedState.user = cached.user || {};
   updateHeaderUserUI();
+  updateMuteUI();
 
   try {
     const [info, me] = await Promise.all([
-      fetch('/api/info').then((r) => r.json()),
+      apiFetch('/api/info'),
       apiFetch('/api/auth/me'),
     ]);
     sharedState.runtimeInfo = info;
@@ -84,7 +105,7 @@ async function hydrateAppShell() {
       serverStatusPill.textContent = info.mock ? 'MOCK ONLINE' : 'LIVE GPU ONLINE';
       serverStatusPill.className = info.mock ? 'cw-badge badge-warn' : 'cw-badge badge-ok';
     }
-  } catch (err) {
+  } catch {
     if (serverStatusPill) {
       serverStatusPill.textContent = 'OFFLINE';
       serverStatusPill.className = 'cw-badge badge-crit';
@@ -94,35 +115,69 @@ async function hydrateAppShell() {
 
 const alertsClient = new AlertsWSClient({
   onStateChange: (st) => {
-    if (serverStatusPill && st === 'offline') {
-      serverStatusPill.textContent = 'RECONNECTING';
+    if (!serverStatusPill) return;
+    if (st === 'reconnecting') {
+      serverStatusPill.textContent = 'Reconnecting...';
       serverStatusPill.className = 'cw-badge badge-warn';
-    } else if (serverStatusPill && st === 'online') {
+    } else if (st === 'online') {
+      setServerOfflineBanner(false);
       serverStatusPill.textContent = sharedState.runtimeInfo?.mock ? 'MOCK ONLINE' : 'ONLINE';
       serverStatusPill.className = sharedState.runtimeInfo?.mock ? 'cw-badge badge-warn' : 'cw-badge badge-ok';
+    }
+  },
+  onConnectionTransition: (kind) => {
+    if (kind === 'lost') {
+      setServerOfflineBanner(true, 'Live connection lost — reconnecting automatically.');
+      showToast('Connection lost', 'Attempting automatic WebSocket reconnect...', 'info', { dedupeKey: 'ws_conn_state' });
+    } else if (kind === 'restored') {
+      setServerOfflineBanner(false);
+      showToast('Connection restored', 'Live telemetry stream active again.', 'info', { dedupeKey: 'ws_conn_state' });
     }
   },
   onMessage: (msg) => {
     if (msg.type === 'init') {
       sharedState.latestAlerts = msg.alerts || [];
+      for (const a of sharedState.latestAlerts) {
+        if (a?.id) shownAlertIds.add(a.id);
+      }
       sharedState.latestSummary = msg.summary || null;
     } else if (msg.type === 'alert' && msg.alert) {
-      sharedState.latestAlerts = [msg.alert, ...sharedState.latestAlerts].slice(0, 50);
+      const al = msg.alert;
+      const alreadyShown = Boolean(al.id && shownAlertIds.has(al.id));
+      if (al.id) shownAlertIds.add(al.id);
+
+      const existsIdx = sharedState.latestAlerts.findIndex((x) => x.id === al.id);
+      if (existsIdx >= 0) {
+        sharedState.latestAlerts[existsIdx] = al;
+      } else {
+        sharedState.latestAlerts = [al, ...sharedState.latestAlerts].slice(0, 50);
+      }
       if (msg.summary) sharedState.latestSummary = msg.summary;
-      showToast(
-        `${msg.alert.alert_type.replace('_', ' ').toUpperCase()} — ${msg.alert.source_name || 'Camera'}`,
-        msg.alert.message,
-        msg.alert.severity
-      );
+
+      // Notification design rules: popup toast + chime ONLY for NEW CRITICAL alerts!
+      // Non-critical warnings/info flow silently to the Alerts feed and bell counter badge.
+      if (!alreadyShown && !al.deduplicated && al.severity === 'critical') {
+        showToast(
+          `${al.alert_type.replace('_', ' ').toUpperCase()} — ${al.source_name || 'Camera'}`,
+          al.message,
+          'critical',
+          { dedupeKey: `crit_${al.camera_id || al.job_id || ''}_${al.alert_type}` }
+        );
+      }
     } else if (msg.type === 'alert_updated' && msg.alert) {
-      sharedState.latestAlerts = sharedState.latestAlerts.map((a) => (a.id === msg.alert.id ? msg.alert : a));
+      const al = msg.alert;
+      const idx = sharedState.latestAlerts.findIndex((a) => a.id === al.id);
+      if (idx >= 0) {
+        sharedState.latestAlerts[idx] = al;
+      } else {
+        sharedState.latestAlerts = [al, ...sharedState.latestAlerts].slice(0, 50);
+      }
       if (msg.summary) sharedState.latestSummary = msg.summary;
     } else if (msg.type === 'kpi' && msg.summary) {
       sharedState.latestSummary = msg.summary;
     }
 
-    const hasUnread = sharedState.latestAlerts.some((a) => a.status === 'new');
-    if (bellUnreadDot) bellUnreadDot.style.display = hasUnread ? 'block' : 'none';
+    updateUnreadBadge();
     if (typeof sharedState.onAlertsEvent === 'function') {
       sharedState.onAlertsEvent(msg, sharedState);
     }
@@ -158,7 +213,18 @@ async function renderRoute() {
   }
 }
 
-// Navigation bindings
+dndToggleBtn?.addEventListener('click', () => {
+  const nextMuted = !isNotificationsMuted();
+  setNotificationsMuted(nextMuted);
+  showToast(
+    nextMuted ? 'Notifications muted (DND)' : 'Notifications enabled',
+    '',
+    'info',
+    { bypassMute: true, dedupeKey: nextMuted ? 'dnd_muted' : 'dnd_enabled' }
+  );
+});
+window.addEventListener('cw:mute-changed', updateMuteUI);
+
 document.querySelectorAll('.nav-rail-btn[data-page]').forEach((btn) => {
   btn.addEventListener('click', () => {
     window.location.hash = '#' + btn.dataset.page;

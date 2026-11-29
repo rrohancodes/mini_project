@@ -670,7 +670,9 @@ class CrowdAnalyzer:
         if over_capacity and not cap_alert.on:
             cap_alert.on = True
             cap_alert.streak = 0
-            msg = f"OVER CAPACITY: {current_count}/{self.capacity} (limit exceeded by {current_count - self.capacity})"
+            over_by = current_count - self.capacity
+            detail = f"limit exceeded by {over_by}" if over_by > 0 else "100% capacity reached"
+            msg = f"OVER CAPACITY: {current_count}/{self.capacity} ({detail})"
             self.events.append((t_sec, "OVER CAPACITY", "START", round(self.peak_s, 2), current_count, None if med is None else round(med, 2)))
             self.cap_breach_events.append((t_sec, msg, "START", current_count, self.capacity))
             triggered_events.append({
