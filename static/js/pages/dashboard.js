@@ -20,17 +20,20 @@ export async function mountDashboard(container, sharedState) {
   let occupancySeries = [];
   let devices = [];
 
+  let venueStatus = null;
   try {
-    const [camRes, sumRes, occRes, devList] = await Promise.all([
+    const [camRes, sumRes, occRes, devList, venRes] = await Promise.all([
       apiFetch('/api/cameras'),
       apiFetch('/api/analytics/summary'),
       apiFetch('/api/analytics/occupancy'),
       listVideoInputDevices(),
+      apiFetch('/api/venue/status'),
     ]);
     cameras = camRes.cameras || [];
     summary = sumRes;
     occupancySeries = occRes.series || [];
     devices = devList || [];
+    venueStatus = venRes;
   } catch (err) {
     container.innerHTML = `<div class="cw-card" style="padding:24px;color:#FCA5A5;">Dashboard failed to load: ${escapeHtml(err.message)}</div>`;
     return;
@@ -70,6 +73,56 @@ export async function mountDashboard(container, sharedState) {
             ${renderCameraCardHtml('B', slotBCam, cameras, devices)}
           </div>
         `}
+
+        <!-- Live Venue Capacity Control Card -->
+        <div id="venueCapCard" class="cw-card" style="padding:18px 20px;display:flex;flex-direction:column;gap:12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <strong style="font-size:1rem;">Live Venue Capacity</strong>
+              <span id="vcStateBadge" class="cw-badge badge-ok">${escapeHtml(venueStatus?.state || 'NORMAL')}</span>
+              <span id="vcFraction" style="font-size:1.1rem;font-weight:800;">${venueStatus?.inside ?? 0} / ${venueStatus?.capacity ?? 43}</span>
+              <span id="vcFreeText" style="font-size:0.82rem;color:var(--text-secondary);">(${venueStatus?.free ?? 43} spots left)</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <a id="vcGateDisplayLink" href="/gate-display?token=${encodeURIComponent(venueStatus?.display_token || '')}" target="_blank" rel="noopener" class="cw-btn cw-btn-ghost" style="padding:6px 12px;font-size:0.78rem;">Gate Display &nearr;</a>
+            </div>
+          </div>
+
+          <div style="height:12px;background:#232626;border-radius:999px;overflow:hidden;">
+            <div id="vcProgressBar" style="height:100%;width:${Math.min(100, venueStatus?.pct || 0)}%;background:#22C55E;border-radius:999px;transition:width 0.3s ease,background-color 0.3s ease;"></div>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <label style="font-size:0.78rem;color:var(--text-secondary);">Capacity:
+                <input id="vcCapInput" type="number" min="1" max="50000" value="${venueStatus?.capacity ?? 43}" class="cw-input" style="width:76px;padding:5px 8px;font-size:0.82rem;margin-left:4px;"/>
+              </label>
+              <button id="vcSaveCapBtn" class="cw-btn cw-btn-primary" style="padding:6px 12px;font-size:0.78rem;">Save</button>
+              <label style="font-size:0.78rem;color:var(--text-secondary);margin-left:6px;">Start:
+                <input id="vcStartInput" type="number" min="0" max="50000" value="${venueStatus?.starting_count ?? 0}" class="cw-input" style="width:68px;padding:5px 8px;font-size:0.82rem;margin-left:4px;"/>
+              </label>
+              <button id="vcSetStartBtn" class="cw-btn cw-btn-ghost" style="padding:6px 10px;font-size:0.78rem;">Set</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button id="vcPlusOneBtn" class="cw-btn cw-btn-ghost" style="padding:6px 12px;font-size:0.82rem;font-weight:700;">+1</button>
+              <button id="vcMinusOneBtn" class="cw-btn cw-btn-ghost" style="padding:6px 12px;font-size:0.82rem;font-weight:700;">-1</button>
+              <button id="vcResetBtn" class="cw-btn cw-btn-ghost" style="padding:6px 12px;font-size:0.78rem;color:#FCA5A5;">Reset</button>
+            </div>
+          </div>
+
+          <div id="vcResetConfirm" style="display:none;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.4);border-radius:12px;">
+            <span style="font-size:0.8rem;color:#FCA5A5;">Reset inside count &amp; gate counters to 0? (Logged to audit trail)</span>
+            <div style="display:flex;gap:8px;">
+              <button id="vcResetConfirmYes" class="cw-btn cw-btn-primary" style="padding:5px 12px;font-size:0.76rem;background:#EF4444;">Confirm Reset</button>
+              <button id="vcResetConfirmNo" class="cw-btn cw-btn-ghost" style="padding:5px 10px;font-size:0.76rem;">Cancel</button>
+            </div>
+          </div>
+
+          <div style="font-size:0.74rem;color:var(--text-muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+            <span>Gate IN: <strong id="vcGateIn">${venueStatus?.gate_in ?? 0}</strong> &middot; Gate OUT: <strong id="vcGateOut">${venueStatus?.gate_out ?? 0}</strong></span>
+            <span>Advisory only: alerts and signage do not physically block entry.</span>
+          </div>
+        </div>
 
         <!-- Gate vs Hall Mismatch Warning Banner -->
         <div id="mismatchBanner" class="cw-card" style="display:${summary.mismatch_flag ? 'flex' : 'none'};padding:12px 18px;align-items:center;justify-content:space-between;background:var(--amber-soft);border-color:rgba(245,158,11,0.4);">
@@ -151,6 +204,95 @@ export async function mountDashboard(container, sharedState) {
     }
   });
 
+  function applyVenueStatus(v) {
+    if (!v) return;
+    const badge = document.getElementById('vcStateBadge');
+    const frac = document.getElementById('vcFraction');
+    const freeEl = document.getElementById('vcFreeText');
+    const bar = document.getElementById('vcProgressBar');
+    const gIn = document.getElementById('vcGateIn');
+    const gOut = document.getElementById('vcGateOut');
+    const capIn = document.getElementById('vcCapInput');
+    const stIn = document.getElementById('vcStartInput');
+    if (frac) frac.textContent = `${v.inside} / ${v.capacity}`;
+    if (freeEl) {
+      freeEl.textContent = v.state === 'FULL'
+        ? (v.over_by > 0 ? `(Over capacity by ${v.over_by})` : '(VENUE FULL)')
+        : `(${v.free} spots left · ${v.pct}%)`;
+    }
+    if (gIn) gIn.textContent = v.gate_in ?? 0;
+    if (gOut) gOut.textContent = v.gate_out ?? 0;
+    if (capIn && document.activeElement !== capIn) capIn.value = v.capacity;
+    if (stIn && document.activeElement !== stIn) stIn.value = v.starting_count ?? 0;
+    if (badge) {
+      badge.textContent = v.state === 'FULL' ? 'FULL' : v.state === 'WARNING' ? 'WARNING' : 'NORMAL';
+      badge.className = `cw-badge ${v.state === 'FULL' ? 'badge-crit' : v.state === 'WARNING' ? 'badge-warn' : 'badge-ok'}`;
+    }
+    if (bar) {
+      bar.style.width = `${Math.min(100, Math.max(0, v.pct || 0))}%`;
+      bar.style.background = v.state === 'FULL' ? '#EF4444' : v.state === 'WARNING' ? '#F59E0B' : '#22C55E';
+    }
+    const mb = document.getElementById('mismatchBanner');
+    const mt = document.getElementById('mismatchText');
+    if (mb && mt && v.hall_headcount !== null && v.hall_headcount !== undefined) {
+      mb.style.display = v.mismatch_flag ? 'flex' : 'none';
+      mt.textContent = `Gate inside (${v.inside}) differs from Hall headcount (${v.hall_headcount}) by ${v.mismatch_diff}.`;
+    }
+  }
+  applyVenueStatus(venueStatus);
+
+  document.getElementById('vcSaveCapBtn')?.addEventListener('click', async () => {
+    const val = parseInt(document.getElementById('vcCapInput')?.value || '43', 10);
+    try {
+      const res = await apiFetch('/api/venue/capacity', { method: 'PUT', body: JSON.stringify({ capacity: Math.max(1, val) }) });
+      applyVenueStatus(res.venue);
+      showToast('Capacity saved', `Venue limit set to ${res.venue.capacity}`, 'info', { bypassMute: true });
+    } catch (err) {
+      showToast('Capacity update failed', err.message, 'error');
+    }
+  });
+
+  document.getElementById('vcSetStartBtn')?.addEventListener('click', async () => {
+    const val = parseInt(document.getElementById('vcStartInput')?.value || '0', 10);
+    try {
+      const res = await apiFetch('/api/venue/adjust', { method: 'POST', body: JSON.stringify({ starting_count: Math.max(0, val), reason: 'Dashboard starting count' }) });
+      applyVenueStatus(res.venue);
+      showToast('Starting count updated', `Inside now: ${res.venue.inside}`, 'info', { bypassMute: true });
+    } catch (err) {
+      showToast('Update failed', err.message, 'error');
+    }
+  });
+
+  document.getElementById('vcPlusOneBtn')?.addEventListener('click', async () => {
+    try {
+      const res = await apiFetch('/api/venue/adjust', { method: 'POST', body: JSON.stringify({ delta: 1, reason: 'Manual +1' }) });
+      applyVenueStatus(res.venue);
+    } catch (err) { showToast('Adjust failed', err.message, 'error'); }
+  });
+
+  document.getElementById('vcMinusOneBtn')?.addEventListener('click', async () => {
+    try {
+      const res = await apiFetch('/api/venue/adjust', { method: 'POST', body: JSON.stringify({ delta: -1, reason: 'Manual -1' }) });
+      applyVenueStatus(res.venue);
+    } catch (err) { showToast('Adjust failed', err.message, 'error'); }
+  });
+
+  const resetBox = document.getElementById('vcResetConfirm');
+  document.getElementById('vcResetBtn')?.addEventListener('click', () => {
+    if (resetBox) resetBox.style.display = 'flex';
+  });
+  document.getElementById('vcResetConfirmNo')?.addEventListener('click', () => {
+    if (resetBox) resetBox.style.display = 'none';
+  });
+  document.getElementById('vcResetConfirmYes')?.addEventListener('click', async () => {
+    if (resetBox) resetBox.style.display = 'none';
+    try {
+      const res = await apiFetch('/api/venue/reset', { method: 'POST', body: JSON.stringify({ reason: 'Dashboard reset' }) });
+      applyVenueStatus(res.venue);
+      showToast('Counts reset', 'Inside count & gate counters reset to 0.', 'info', { bypassMute: true });
+    } catch (err) { showToast('Reset failed', err.message, 'error'); }
+  });
+
   // Render initial alert bubbles & KPIs
   renderAlertBubbles(sharedState.latestAlerts);
   updateKpiDom(summary);
@@ -161,6 +303,7 @@ export async function mountDashboard(container, sharedState) {
   // Wire live Alerts WS callbacks into Dashboard
   sharedState.onAlertsEvent = (msg) => {
     renderAlertBubbles(sharedState.latestAlerts);
+    if (msg.venue) applyVenueStatus(msg.venue);
     if (msg.summary) {
       updateKpiDom(msg.summary);
       if (occChart) {

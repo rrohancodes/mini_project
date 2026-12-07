@@ -6,7 +6,7 @@
  *   canvas highlight, and privacy notice ("no face recognition").
  */
 import { apiFetch, escapeHtml, formatUtcTime, showToast, withToken } from '../api.js';
-import { computeContainRect } from '../overlay.js';
+import { bindVideoOverlaySync, computeContainRect } from '../overlay.js';
 
 export async function mountSearch(container) {
   let sourceFilter = '';
@@ -26,9 +26,10 @@ export async function mountSearch(container) {
 
           <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="cw-pill ps-filter active" data-filter="">All sources</button>
-              <button class="cw-pill ps-filter" data-filter="live">Live Cameras</button>
-              <button class="cw-pill ps-filter" data-filter="uploaded">Uploaded Videos</button>
+              <button class="cw-pill ps-filter active" data-filter="">All</button>
+              <button class="cw-pill ps-filter" data-filter="hall">Hall</button>
+              <button class="cw-pill ps-filter" data-filter="gate">Gate</button>
+              <button class="cw-pill ps-filter" data-filter="uploaded">Uploaded</button>
             </div>
             <span style="font-size:0.75rem;color:var(--text-muted);">Match score (0–100%, cosine similarity)</span>
           </div>
@@ -43,9 +44,14 @@ export async function mountSearch(container) {
 
       <!-- RIGHT: PLAYER / SNAPSHOT HIGHLIGHT + PRIVACY NOTICE -->
       <div class="cw-card" style="padding:18px;display:flex;flex-direction:column;gap:14px;position:sticky;top:84px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
           <strong style="font-size:1rem;">Source Playback &amp; Match Highlight</strong>
-          <span id="psMatchMeta" style="font-size:0.76rem;color:var(--text-secondary);">Select any hit</span>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <label style="display:flex;align-items:center;gap:5px;font-size:0.76rem;color:var(--text-secondary);cursor:pointer;">
+              <input type="checkbox" id="psShowBoxes"/> Show boxes
+            </label>
+            <span id="psMatchMeta" style="font-size:0.76rem;color:var(--text-secondary);">Select any hit</span>
+          </div>
         </div>
 
         <div class="cam-stage" style="background:#0F1010;">
@@ -72,16 +78,23 @@ export async function mountSearch(container) {
   const liveImg = document.getElementById('psLiveImg');
   const overlayCanvas = document.getElementById('psOverlayCanvas');
   const placeholder = document.getElementById('psPreviewPlaceholder');
+  const showBoxesEl = document.getElementById('psShowBoxes');
   let activeHit = null;
 
   function drawHighlightBox() {
     if (!overlayCanvas || !activeHit) return;
     const cw = overlayCanvas.clientWidth || 480;
     const ch = overlayCanvas.clientHeight || 270;
-    overlayCanvas.width = cw;
-    overlayCanvas.height = ch;
+    const dpr = window.devicePixelRatio || 1;
+    overlayCanvas.width = Math.round(cw * dpr);
+    overlayCanvas.height = Math.round(ch * dpr);
     const ctx = overlayCanvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cw, ch);
+
+    if (videoEl.style.display !== 'none' && showBoxesEl && !showBoxesEl.checked && !videoEl.paused) {
+      return;
+    }
 
     const sw = videoEl.style.display !== 'none' ? (videoEl.videoWidth || 640) : (liveImg.naturalWidth || 320);
     const sh = videoEl.style.display !== 'none' ? (videoEl.videoHeight || 360) : (liveImg.naturalHeight || 320);
@@ -105,9 +118,9 @@ export async function mountSearch(container) {
     ctx.restore();
   }
 
-  videoEl.addEventListener('seeked', drawHighlightBox);
-  videoEl.addEventListener('loadeddata', drawHighlightBox);
+  bindVideoOverlaySync(videoEl, overlayCanvas, () => drawHighlightBox());
   liveImg.addEventListener('load', drawHighlightBox);
+  if (showBoxesEl) showBoxesEl.addEventListener('change', drawHighlightBox);
 
   function previewHit(hit) {
     const metaEl = document.getElementById('psMatchMeta');
@@ -117,25 +130,50 @@ export async function mountSearch(container) {
     if (placeholder) placeholder.style.display = 'none';
     metaEl.textContent = `${hit.match_score}% match • ${hit.source_name}`;
     detEl.innerHTML = `
-      <div><strong>Source:</strong> ${escapeHtml(hit.source_name)} (${escapeHtml(hit.source_type)})</div>
-      <div><strong>Timestamp:</strong> ${hit.source_type === 'job' ? formatUtcTime(hit.timestamp_s) : formatUtcTime(hit.wall_time)} • Track ID: ${hit.track_id}</div>
+      <div><strong>Source:</strong> ${escapeHtml(hit.source_name)} (${escapeHtml(hit.source_role || hit.source_type)})</div>
+      <div><strong>Timestamp:</strong> ${Number(hit.timestamp_s || 0).toFixed(1)}s (starts at ${Number(hit.start_time ?? Math.max(0, (hit.timestamp_s || 0) - 1.5)).toFixed(1)}s) • Track ID: ${hit.track_id}</div>
     `;
 
     if (hit.video_url) {
       liveImg.style.display = 'none';
       videoEl.style.display = 'block';
       const targetSrc = withToken(hit.video_url);
-      const seekTo = Math.max(0, Number(hit.timestamp_s || 0));
-      if (!videoEl.src.includes(hit.video_url)) {
-        videoEl.src = targetSrc;
+      const rawSeek = hit.start_time !== undefined && hit.start_time !== null
+        ? Number(hit.start_time)
+        : Math.max(0, Number(hit.timestamp_s || 0) - 1.5);
+
+      const seekAndPlay = () => {
+        const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : rawSeek + 1;
+        const clamped = Math.min(Math.max(0, rawSeek), Math.max(0, dur - 0.1));
+        videoEl.currentTime = clamped;
+        videoEl.play().catch(() => {});
+        drawHighlightBox();
+      };
+
+      let curPath = '';
+      let nextPath = '';
+      try {
+        curPath = videoEl.src ? new URL(videoEl.src, window.location.origin).pathname : '';
+        nextPath = new URL(targetSrc, window.location.origin).pathname;
+      } catch {
+        curPath = videoEl.src || '';
+        nextPath = hit.video_url;
+      }
+
+      if (curPath !== nextPath) {
         videoEl.onloadedmetadata = () => {
-          videoEl.currentTime = seekTo;
-          videoEl.pause();
+          videoEl.onloadedmetadata = null;
+          seekAndPlay();
+        };
+        videoEl.src = targetSrc;
+        videoEl.load();
+      } else if (videoEl.readyState < 1) {
+        videoEl.onloadedmetadata = () => {
+          videoEl.onloadedmetadata = null;
+          seekAndPlay();
         };
       } else {
-        videoEl.currentTime = seekTo;
-        videoEl.pause();
-        drawHighlightBox();
+        seekAndPlay();
       }
     } else {
       videoEl.style.display = 'none';

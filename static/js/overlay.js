@@ -87,16 +87,6 @@ export function drawCountingLine(ctx, rect, lineCfg, interactive = false) {
   const x2 = rect.x + (lineCfg.x2 ?? 0.85) * rect.w;
   const y2 = rect.y + (lineCfg.y2 ?? 0.55) * rect.h;
 
-  ctx.save();
-  ctx.shadowColor = 'rgba(242, 107, 29, 0.85)';
-  ctx.shadowBlur = 10;
-  ctx.strokeStyle = '#F26B1D';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(x1, y1);
-  ctx.lineTo(x2, y2);
-  ctx.stroke();
-
   // Compute perpendicular IN normal vector
   const lx = x2 - x1;
   const ly = y2 - y1;
@@ -108,6 +98,29 @@ export function drawCountingLine(ctx, rect, lineCfg, interactive = false) {
     nx = -nx;
     ny = -ny;
   }
+
+  ctx.save();
+  // Hysteresis dead-zone band
+  const hystPx = (lineCfg.hysteresis ?? 0.025) * rect.h;
+  ctx.setLineDash([5, 5]);
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+  ctx.lineWidth = 1.25;
+  for (const sign of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(x1 + nx * hystPx * sign, y1 + ny * hystPx * sign);
+    ctx.lineTo(x2 + nx * hystPx * sign, y2 + ny * hystPx * sign);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  ctx.shadowColor = 'rgba(242, 107, 29, 0.85)';
+  ctx.shadowBlur = 10;
+  ctx.strokeStyle = '#F26B1D';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
 
   const mx = (x1 + x2) * 0.5;
   const my = (y1 + y2) * 0.5;
@@ -169,9 +182,23 @@ export function drawTelemetryOverlay(canvas, telemetry, { sourceW = 640, sourceH
     drawDensityHeatmap(ctx, rect, telemetry.density_grid);
   }
 
-  // 2. Gate counting line overlay
+  // 2. Gate counting line + track trails overlay
   if (telemetry?.role === 'gate' && countingLine) {
     drawCountingLine(ctx, rect, countingLine, false);
+    const trails = telemetry?.gate_trails || {};
+    ctx.lineWidth = 1.75;
+    for (const pts of Object.values(trails)) {
+      if (!Array.isArray(pts) || pts.length < 2) continue;
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.75)';
+      ctx.beginPath();
+      pts.forEach(([tx, ty], i) => {
+        const px = rect.x + tx * rect.w;
+        const py = rect.y + ty * rect.h;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+    }
   }
 
   // 3. Bounding boxes + IDs + speed (`bh/s`) + fall warnings
@@ -228,4 +255,137 @@ export function drawTelemetryOverlay(canvas, telemetry, { sourceW = 640, sourceH
       }
     }
   }
+}
+
+export function interpolateOverlayFrame(frames, mediaTime) {
+  if (!Array.isArray(frames) || frames.length === 0) return null;
+  const t = Number(mediaTime || 0);
+  if (t <= frames[0].t || frames.length === 1) return frames[0];
+  const last = frames[frames.length - 1];
+  if (t >= last.t) return last;
+
+  let lo = 0;
+  let hi = frames.length - 1;
+  while (lo < hi - 1) {
+    const mid = (lo + hi) >> 1;
+    if (frames[mid].t <= t) lo = mid;
+    else hi = mid;
+  }
+  const f0 = frames[lo];
+  const f1 = frames[lo + 1];
+  const dt = (f1.t || 0) - (f0.t || 0);
+  if (dt <= 1e-4) return f0;
+  const alpha = Math.max(0, Math.min(1, (t - f0.t) / dt));
+
+  const map1 = new Map();
+  for (const b of (f1.boxes || [])) {
+    if (b.id !== undefined && b.id !== null) map1.set(b.id, b);
+  }
+  const boxes = [];
+  for (const b0 of (f0.boxes || [])) {
+    const b1 = b0.id !== undefined && b0.id !== null ? map1.get(b0.id) : null;
+    if (b1 && Array.isArray(b0.norm_bbox) && Array.isArray(b1.norm_bbox)) {
+      const nb = [
+        b0.norm_bbox[0] * (1 - alpha) + b1.norm_bbox[0] * alpha,
+        b0.norm_bbox[1] * (1 - alpha) + b1.norm_bbox[1] * alpha,
+        b0.norm_bbox[2] * (1 - alpha) + b1.norm_bbox[2] * alpha,
+        b0.norm_bbox[3] * (1 - alpha) + b1.norm_bbox[3] * alpha,
+      ];
+      boxes.push({
+        ...(alpha < 0.5 ? b0 : b1),
+        norm_bbox: nb,
+      });
+    } else if (alpha < 0.85) {
+      boxes.push(b0);
+    }
+  }
+  return { ...f0, t, boxes };
+}
+
+export function bindVideoOverlaySync(videoEl, canvasEl, renderFn) {
+  if (!videoEl || !canvasEl || typeof renderFn !== 'function') return () => {};
+  let stopped = false;
+  let rvfcId = null;
+  let rafId = null;
+
+  function syncCanvasSize() {
+    if (stopped || !canvasEl.isConnected) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cw = canvasEl.clientWidth || videoEl.clientWidth || 640;
+    const ch = canvasEl.clientHeight || videoEl.clientHeight || 360;
+    const tw = Math.round(cw * dpr);
+    const th = Math.round(ch * dpr);
+    if (canvasEl.width !== tw || canvasEl.height !== th) {
+      canvasEl.width = tw;
+      canvasEl.height = th;
+    }
+  }
+
+  function renderAt(mediaTime) {
+    if (stopped || !videoEl.isConnected) return;
+    syncCanvasSize();
+    renderFn(mediaTime !== undefined && mediaTime !== null ? mediaTime : (videoEl.currentTime || 0));
+  }
+
+  const hasRvfc = typeof videoEl.requestVideoFrameCallback === 'function';
+
+  function scheduleNext() {
+    if (stopped) return;
+    if (hasRvfc) {
+      rvfcId = videoEl.requestVideoFrameCallback((_now, metadata) => {
+        if (stopped) return;
+        renderAt(metadata && typeof metadata.mediaTime === 'number' ? metadata.mediaTime : videoEl.currentTime);
+        if (!videoEl.paused && !videoEl.ended) scheduleNext();
+      });
+    } else if (!videoEl.paused && !videoEl.ended) {
+      rafId = requestAnimationFrame(() => {
+        if (stopped) return;
+        renderAt(videoEl.currentTime || 0);
+        scheduleNext();
+      });
+    }
+  }
+
+  const onPlay = () => {
+    renderAt(videoEl.currentTime || 0);
+    scheduleNext();
+  };
+  const onSeekOrLoad = () => renderAt(videoEl.currentTime || 0);
+  const onResize = () => {
+    syncCanvasSize();
+    renderAt(videoEl.currentTime || 0);
+  };
+
+  videoEl.addEventListener('play', onPlay);
+  videoEl.addEventListener('seeked', onSeekOrLoad);
+  videoEl.addEventListener('loadedmetadata', onSeekOrLoad);
+  videoEl.addEventListener('loadeddata', onSeekOrLoad);
+  videoEl.addEventListener('pause', onSeekOrLoad);
+  window.addEventListener('resize', onResize);
+  document.addEventListener('fullscreenchange', onResize);
+
+  let ro = null;
+  if (typeof ResizeObserver !== 'undefined') {
+    ro = new ResizeObserver(onResize);
+    ro.observe(videoEl);
+  }
+
+  renderAt(videoEl.currentTime || 0);
+  if (!videoEl.paused && !videoEl.ended) scheduleNext();
+
+  return () => {
+    stopped = true;
+    if (rvfcId !== null && typeof videoEl.cancelVideoFrameCallback === 'function') {
+      try { videoEl.cancelVideoFrameCallback(rvfcId); } catch {}
+    }
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    videoEl.removeEventListener('play', onPlay);
+    videoEl.removeEventListener('seeked', onSeekOrLoad);
+    videoEl.removeEventListener('loadedmetadata', onSeekOrLoad);
+    videoEl.removeEventListener('loadeddata', onSeekOrLoad);
+    videoEl.removeEventListener('pause', onSeekOrLoad);
+    window.removeEventListener('resize', onResize);
+    document.removeEventListener('fullscreenchange', onResize);
+    if (ro) ro.disconnect();
+  };
 }

@@ -198,6 +198,13 @@ Sign in (`demo@crowdwatch.ai` / `demo123`) and click **Live Camera Proof & Guide
 - **Step 4 — Person Search**: Query `"man in red hoodie"` (no face recognition), review `0–100%` match scores, and click **Jump to timestamp**.
 - **Step 5 — Alerts & Analytics**: Acknowledge/resolve alerts, inspect Gate vs Hall mismatch & charts, and **Export CSV**.
 
+### 4. Live Venue Capacity Control & `/gate-display`
+- **Dashboard & Settings**: Default venue capacity is `43` (editable inline via `PUT /api/venue/capacity`), with `inside = max(0, starting_count + gate_in - gate_out)`, manual `+1` / `-1` / `Reset` controls (logged to `venue_audit_log`), and a progress bar (`<80%` green `NORMAL`, `80–99%` amber `WARNING`, `>=100%` red `FULL`).
+- **Auto-Resolved Alerts**: Crossing `>=100%` creates/deduplicates an `over_capacity` alert; dropping below capacity auto-resolves it.
+- **Read-Only Second Screen**: Open `/gate-display?token=<display_token>` (linked from the Dashboard) on a gate tablet for a giant green **ENTRY OPEN — X spots left** / red **ENTRY CLOSED — VENUE FULL** sign.
+- **Advisory Notice**: All capacity alerts and signage are **advisory only** and do not physically block entry.
+- **Calibrate Gate & Synced Overlays**: `#cameras` -> **Calibrate Gate** lets you drag P1/P2 & flip `mirrored` direction over `gate.mp4` with hysteresis band, track trails, event thumbnails, and manual ground-truth comparison; `#demo` and `#search` use `requestVideoFrameCallback` + `interpolateOverlayFrame` + DPR canvas scaling for frame-accurate box alignment.
+
 ---
 
 ## Automated Verification, Benchmarking & Tuning

@@ -33,7 +33,7 @@ export async function mountSettings(container, sharedState) {
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
           <div>
             <label style="display:block;font-size:0.8rem;color:var(--text-secondary);margin-bottom:6px;">Default Capacity Limit (--capacity)</label>
-            <input id="setDefCap" type="number" min="1" max="50000" class="cw-input" value="${comp.default_capacity ?? 500}"/>
+            <input id="setDefCap" type="number" min="1" max="50000" class="cw-input" value="${comp.default_capacity ?? 43}"/>
           </div>
           <div>
             <label style="display:block;font-size:0.8rem;color:var(--text-secondary);margin-bottom:6px;">Density Alert Ratio (--density-alert)</label>

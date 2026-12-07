@@ -9,7 +9,7 @@
  */
 import { apiFetch, escapeHtml, formatUtcTime, showToast, withToken } from '../api.js';
 import { listVideoInputDevices, WebcamStreamer } from '../camera.js';
-import { computeContainRect, drawTelemetryOverlay } from '../overlay.js';
+import { bindVideoOverlaySync, computeContainRect, drawTelemetryOverlay, interpolateOverlayFrame } from '../overlay.js';
 import { CameraWSClient } from '../ws.js';
 
 const STEPS = [
@@ -45,7 +45,7 @@ export async function mountDemo(container, sharedState) {
 
   function renderFrame() {
     if (cleanupStep) {
-      try { cleanupStep(); } catch {}
+      try { cleanupStep(); } catch { }
       cleanupStep = null;
     }
 
@@ -218,7 +218,7 @@ export async function mountDemo(container, sharedState) {
         liveCam = created.camera;
       }
       proofCamId = liveCam?.id || null;
-    } catch {}
+    } catch { }
 
     const devOpts = devices.length
       ? devices.map((d, i) => `<option value="${escapeHtml(d.deviceId)}">${escapeHtml(d.label || 'Webcam ' + (i + 1))}</option>`).join('')
@@ -371,14 +371,33 @@ export async function mountDemo(container, sharedState) {
 
           <div class="cam-stage">
             ${cachedReplay
-              ? `<video id="s2Video" controls autoplay loop muted playsinline src="${withToken(`/api/demo/video/${role}`)}"></video>`
-              : `<img id="s2SimImg" class="sim-frame" alt="Simulated stage"/>`}
+        ? `<video id="s2Video" controls autoplay loop muted playsinline src="${withToken(`/api/demo/video/${role}`)}"></video>`
+        : `<img id="s2SimImg" class="sim-frame" alt="Simulated stage"/>`}
             <canvas id="s2Canvas" class="overlay-canvas"></canvas>
             <div class="hud-top-row">
               <span class="cw-badge badge-live"><span class="live-dot"></span> ${role.toUpperCase()}</span>
               <div id="s2HudRow" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
             </div>
           </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:10px;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              ${cachedReplay ? `
+                <button id="s2PlayBtn" class="cw-btn cw-btn-ghost" style="padding:5px 10px;font-size:0.75rem;">Play</button>
+                <button id="s2PauseBtn" class="cw-btn cw-btn-ghost" style="padding:5px 10px;font-size:0.75rem;">Pause</button>
+                <button id="s2RestartBtn" class="cw-btn cw-btn-ghost" style="padding:5px 10px;font-size:0.75rem;">Restart</button>
+                <button class="cw-pill s2-speed active" data-spd="1" style="padding:4px 9px;font-size:0.74rem;">x1</button>
+                <button class="cw-pill s2-speed" data-spd="2" style="padding:4px 9px;font-size:0.74rem;">x2</button>
+                <button class="cw-pill s2-speed" data-spd="4" style="padding:4px 9px;font-size:0.74rem;">x4</button>
+              ` : ''}
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <button class="cw-btn cw-btn-ghost s2-cap-preset" data-cap="10" style="padding:5px 9px;font-size:0.74rem;">Cap 10</button>
+              <button class="cw-btn cw-btn-ghost s2-cap-preset" data-cap="20" style="padding:5px 9px;font-size:0.74rem;">Cap 20</button>
+              <button id="s2Sim5Btn" class="cw-btn cw-btn-primary" style="padding:5px 11px;font-size:0.75rem;">Simulate +5 people</button>
+            </div>
+          </div>
+          <div id="s2VenueBanner" style="margin-top:8px;font-size:0.78rem;color:var(--text-secondary);"></div>
         </div>
 
         <div style="display:flex;flex-direction:column;gap:12px;">
@@ -397,6 +416,45 @@ export async function mountDemo(container, sharedState) {
     const hudRow = document.getElementById('s2HudRow');
     const metricsCard = document.getElementById('s2MetricsCard');
     const eventsBox = document.getElementById('s2EventsBox');
+    const venueBanner = document.getElementById('s2VenueBanner');
+
+    function renderVenueLine(v) {
+      if (!venueBanner || !v) return;
+      const col = v.state === 'FULL' ? '#FCA5A5' : v.state === 'WARNING' ? '#FDE68A' : '#86EFAC';
+      venueBanner.innerHTML = `Venue inside: <strong style="color:${col};">${v.inside} / ${v.capacity} (${v.state})</strong> · <a href="/gate-display?token=${encodeURIComponent(v.display_token || '')}" target="_blank" rel="noopener" style="color:var(--orange-primary);text-decoration:underline;">Open Gate Display &nearr;</a>`;
+    }
+    apiFetch('/api/venue/status').then(renderVenueLine).catch(() => {});
+
+    const s2VidCtrl = document.getElementById('s2Video');
+    document.getElementById('s2PlayBtn')?.addEventListener('click', () => s2VidCtrl?.play().catch(() => {}));
+    document.getElementById('s2PauseBtn')?.addEventListener('click', () => s2VidCtrl?.pause());
+    document.getElementById('s2RestartBtn')?.addEventListener('click', () => {
+      if (s2VidCtrl) { s2VidCtrl.currentTime = 0; s2VidCtrl.play().catch(() => {}); }
+    });
+    document.querySelectorAll('.s2-speed').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.s2-speed').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        if (s2VidCtrl) s2VidCtrl.playbackRate = parseFloat(btn.dataset.spd || '1');
+      });
+    });
+    document.querySelectorAll('.s2-cap-preset').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const cap = parseInt(btn.dataset.cap || '10', 10);
+        try {
+          const r = await apiFetch('/api/venue/capacity', { method: 'PUT', body: JSON.stringify({ capacity: cap, reason: 'Demo preset' }) });
+          renderVenueLine(r.venue);
+          showToast('Demo capacity updated', `Limit set to ${cap}`, 'info', { bypassMute: true });
+        } catch (err) { showToast('Capacity error', err.message, 'error'); }
+      });
+    });
+    document.getElementById('s2Sim5Btn')?.addEventListener('click', async () => {
+      try {
+        const r = await apiFetch('/api/venue/simulate-gate-in', { method: 'POST', body: JSON.stringify({ count: 5 }) });
+        renderVenueLine(r.venue);
+        showToast('Simulated +5 gate entries', `Inside: ${r.venue.inside}/${r.venue.capacity} (${r.venue.state})`, r.venue.state === 'FULL' ? 'warning' : 'info', { bypassMute: true });
+      } catch (err) { showToast('Simulate error', err.message, 'error'); }
+    });
 
     function updateCards(tel) {
       if (isGate && tel.gate) {
@@ -441,25 +499,16 @@ export async function mountDemo(container, sharedState) {
         ${evList.length ? evList.map((e) => `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid var(--border-subtle);"><strong>[${e.time_s}s]</strong> ${escapeHtml(e.alert)} (${e.state})</div>`).join('') : '<div style="font-size:0.78rem;color:var(--text-muted);">No anomalous transitions triggered.</div>'}
       `;
 
-      let rafId = null;
-      let stopped = false;
-
-      function syncFrame() {
-        if (stopped || !videoEl) return;
-        const curT = videoEl.currentTime || 0;
-        // Binary search closest frame <= curT
-        let lo = 0, hi = frames.length - 1, best = frames[0];
-        while (lo <= hi) {
-          const mid = (lo + hi) >> 1;
-          if (frames[mid].t <= curT) { best = frames[mid]; lo = mid + 1; }
-          else hi = mid - 1;
-        }
+      const unbindSync = bindVideoOverlaySync(videoEl, canvasEl, (mediaTime) => {
+        const best = interpolateOverlayFrame(frames, mediaTime);
+        if (!best) return;
         const tel = {
           role,
           boxes: best.boxes || [],
           density_grid: best.density_grid || null,
           pose_keypoints: best.pose_keypoints || [],
           gate: best.gate || null,
+          gate_trails: best.gate_trails || null,
           count: best.count,
           capacity: best.capacity,
           peak_density: best.peak_density,
@@ -473,21 +522,15 @@ export async function mountDemo(container, sharedState) {
           countingLine: lineCfg,
         });
         updateCards(tel);
-        rafId = requestAnimationFrame(syncFrame);
-      }
-
-      rafId = requestAnimationFrame(syncFrame);
-      return () => {
-        stopped = true;
-        if (rafId) cancelAnimationFrame(rafId);
-      };
+      });
+      return unbindSync;
     }
 
     // Fallback: live simulated WebSocket stream when not pre-analyzed yet
     const camObj = isGate ? demoStatus?.gate_camera : demoStatus?.hall_camera;
     if (!camObj) {
       metricsCard.innerHTML = 'No camera registered. Click <strong>Load demo footage</strong> above.';
-      return () => {};
+      return () => { };
     }
     const simImg = document.getElementById('s2SimImg');
     const ws = new CameraWSClient(camObj.id, {
@@ -571,12 +614,44 @@ export async function mountDemo(container, sharedState) {
       const titleEl = document.getElementById('s4PrevTitle');
       if (!titleEl || !vidEl || !imgEl) return;
       activeHit = hit;
-      titleEl.textContent = `${hit.source_name} · ${formatUtcTime(hit.timestamp_s)} (${hit.match_score}% match score)`;
+      titleEl.textContent = `${hit.source_name} · ${Number(hit.timestamp_s || 0).toFixed(1)}s (${hit.match_score}% match score)`;
       if (hit.video_url) {
         imgEl.style.display = 'none';
         vidEl.style.display = 'block';
-        vidEl.src = withToken(hit.video_url);
-        vidEl.onloadedmetadata = () => { vidEl.currentTime = Number(hit.timestamp_s || 0); vidEl.pause(); };
+        const targetSrc = withToken(hit.video_url);
+        const rawSeek = hit.start_time !== undefined && hit.start_time !== null
+          ? Number(hit.start_time)
+          : Math.max(0, Number(hit.timestamp_s || 0) - 1.5);
+        const seekAndPlay = () => {
+          const dur = Number.isFinite(vidEl.duration) && vidEl.duration > 0 ? vidEl.duration : rawSeek + 1;
+          vidEl.currentTime = Math.min(Math.max(0, rawSeek), Math.max(0, dur - 0.1));
+          vidEl.play().catch(() => {});
+          drawBox();
+        };
+        let curPath = '';
+        let nextPath = '';
+        try {
+          curPath = vidEl.src ? new URL(vidEl.src, window.location.origin).pathname : '';
+          nextPath = new URL(targetSrc, window.location.origin).pathname;
+        } catch {
+          curPath = vidEl.src || '';
+          nextPath = hit.video_url;
+        }
+        if (curPath !== nextPath) {
+          vidEl.onloadedmetadata = () => {
+            vidEl.onloadedmetadata = null;
+            seekAndPlay();
+          };
+          vidEl.src = targetSrc;
+          vidEl.load();
+        } else if (vidEl.readyState < 1) {
+          vidEl.onloadedmetadata = () => {
+            vidEl.onloadedmetadata = null;
+            seekAndPlay();
+          };
+        } else {
+          seekAndPlay();
+        }
       } else {
         vidEl.style.display = 'none';
         imgEl.style.display = 'block';
@@ -629,7 +704,7 @@ export async function mountDemo(container, sharedState) {
       apiFetch('/api/alerts?status=all&limit=10'),
       apiFetch('/api/analytics/summary'),
     ]);
-    if (!body.isConnected) return () => {};
+    if (!body.isConnected) return () => { };
     const alerts = alRes.alerts || [];
     body.innerHTML = `
       <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:18px;align-items:start;">
@@ -673,14 +748,14 @@ export async function mountDemo(container, sharedState) {
     document.getElementById('s5CsvBtn')?.addEventListener('click', () => {
       window.open(withToken('/api/analytics/summary.csv'), '_blank');
     });
-    return () => {};
+    return () => { };
   }
 
   renderFrame();
   return () => {
     if (pollTimer) clearInterval(pollTimer);
     if (cleanupStep) {
-      try { cleanupStep(); } catch {}
+      try { cleanupStep(); } catch { }
     }
   };
 }

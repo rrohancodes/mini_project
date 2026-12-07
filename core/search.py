@@ -280,6 +280,7 @@ class PersonIndexer:
         *,
         source_type: str = "camera",
         source_name: str = "Camera",
+        source_role: str = "",
         camera_id: Optional[str] = None,
         job_id: Optional[str] = None,
         interval_secs: float = 1.0,
@@ -288,6 +289,7 @@ class PersonIndexer:
     ) -> None:
         self.source_type = source_type
         self.source_name = source_name
+        self.source_role = source_role or ("gate" if "gate" in source_name.lower() else ("hall" if "hall" in source_name.lower() else ""))
         self.camera_id = camera_id
         self.job_id = job_id
         self.interval_secs = max(float(interval_secs), 0.25)
@@ -357,6 +359,7 @@ class PersonIndexer:
                 thumbnail_path=thumb_name,
                 camera_id=self.camera_id or (camera_id if self.source_type == "camera" else None),
                 job_id=self.job_id,
+                source_role=self.source_role,
                 mock_tags=mock_tags,
                 db_path=self.db_path,
             )
@@ -433,24 +436,41 @@ def search_people_by_description(
                 if len(tok) >= 3 and tok in row["mock_tags"].lower():
                     score = min(98, max(score, 84))
 
+        s_role = (row.get("source_role") or "").lower()
+        if not s_role:
+            sname_low = (row.get("source_name") or "").lower()
+            if "gate" in sname_low:
+                s_role = "gate"
+            elif "hall" in sname_low:
+                s_role = "hall"
+
+        ts_val = float(row.get("timestamp_s") or 0.0)
+        start_time = round(max(0.0, ts_val - 1.5), 2)
+        if row.get("job_id"):
+            v_url = f"/api/jobs/{row['job_id']}/video"
+        elif s_role in ("gate", "hall"):
+            v_url = f"/api/demo/video/{s_role}"
+        elif row.get("camera_id"):
+            v_url = f"/api/cameras/{row['camera_id']}/video"
+        else:
+            v_url = None
+
         scored.append({
             "id": row["id"],
             "vector_id": vid,
             "source_type": row["source_type"],
+            "source_role": s_role,
             "camera_id": row["camera_id"],
             "job_id": row["job_id"],
             "source_name": row["source_name"],
             "track_id": row["track_id"],
-            "timestamp_s": row["timestamp_s"],
+            "timestamp_s": ts_val,
+            "start_time": start_time,
             "wall_time": row["wall_time"],
             "bbox": row["bbox"],
             "match_score": score,
             "thumbnail_url": f"/api/snapshots/thumb/{Path(row['thumbnail_path']).name}",
-            "video_url": (
-                f"/api/jobs/{row['job_id']}/video"
-                if row.get("job_id")
-                else (f"/api/cameras/{row['camera_id']}/video" if row.get("camera_id") else None)
-            ),
+            "video_url": v_url,
         })
 
     deduped = dedupe_search_hits(scored, window_s=5.0)[: max(1, int(top_k))]

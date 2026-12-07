@@ -422,8 +422,8 @@ class CrowdAnalyzer:
         self.tracker = MultiObjectTracker(
             high_thresh=max(self.conf, 0.28),
             low_thresh=0.10,
-            iou_thresh=0.25,
-            max_lost=max(int(self.src_fps * 1.2), 15),
+            iou_thresh=0.22 if self.role == "gate" else 0.25,
+            max_lost=max(int(self.src_fps * 1.2), 20),
         )
         self.history: Dict[int, deque] = defaultdict(lambda: deque(maxlen=max(self.trail_len, self.gap + 2)))
         self.last_seen: Dict[int, int] = {}
@@ -574,15 +574,24 @@ class CrowdAnalyzer:
             self.all_median_speeds.append(med)
         hot_med = statistics.median(hot_speeds) if len(hot_speeds) >= self.min_hot else None
 
-        # 4. Optional Gate Line Counting
+        # 4. Optional Gate Line Counting (evaluated on bottom-center foot point)
         gate_stats = None
+        gate_trails: Dict[int, List[Tuple[float, float]]] = {}
         if self.gate_counter is not None:
             norm_tracks = [
-                (b["id"], (b["norm_bbox"][0] + b["norm_bbox"][2]) * 0.5, (b["norm_bbox"][1] + b["norm_bbox"][3]) * 0.5)
+                (b["id"], (b["norm_bbox"][0] + b["norm_bbox"][2]) * 0.5, b["norm_bbox"][3])
                 for b in box_payloads
                 if b["id"] is not None
             ]
-            gate_stats = self.gate_counter.update(norm_tracks, self.frame_no)
+            bboxes_by_id = {b["id"]: b["bbox"] for b in box_payloads if b["id"] is not None}
+            gate_stats = self.gate_counter.update(
+                norm_tracks,
+                self.frame_no,
+                timestamp_s=t_sec,
+                frame_bgr=frame,
+                bboxes_by_id=bboxes_by_id,
+            )
+            gate_trails = self.gate_counter.get_trails()
             if draw and out is not None and hasattr(self.gate_counter, "draw_on_frame"):
                 self.gate_counter.draw_on_frame(out)
 
@@ -752,6 +761,7 @@ class CrowdAnalyzer:
             "pose_keypoints": pose_keypoints,
             "density_grid": density_grid,
             "gate": gate_stats,
+            "gate_trails": gate_trails,
             "active_alerts": active,
             "triggered_events": triggered_events,
             "oom_recovered": oom_recovered,

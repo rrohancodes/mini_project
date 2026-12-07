@@ -64,23 +64,31 @@ from core.config import (
     resolve_demo_video_path,
 )
 from core.db import (
+    db_adjust_venue_counts,
     db_create_alert,
     db_create_camera,
     db_create_company_and_user,
     db_delete_camera,
     db_find_cached_job,
     db_get_company,
+    db_get_company_by_display_token,
     db_get_history,
     db_get_job,
     db_get_camera,
     db_get_snapshot_owner,
     db_get_user_by_email,
     db_get_user_by_id,
+    db_get_venue_status,
     db_insert_job,
     db_insert_occupancy_sample,
     db_list_alerts,
     db_list_cameras,
+    db_list_venue_audit,
     db_lock,
+    db_log_venue_audit,
+    db_reset_venue_counts,
+    db_set_camera_runtime,
+    db_set_venue_capacity,
     db_update_alert_status,
     db_update_camera,
     db_update_company_settings,
@@ -93,7 +101,7 @@ from core.db import (
 )
 from core.fall import FallDetector
 from core.gate import GateCounter
-from core.live import alert_hub, camera_manager, resolve_simulated_video
+from core.live import alert_hub, camera_manager, evaluate_venue_capacity_alerts, resolve_simulated_video
 from core.search import PersonIndexer, search_people_by_description
 from crowd_density import CrowdAnalyzer
 from prepare_demo import ensure_demo_cameras, run_prepare_demo
@@ -589,7 +597,7 @@ class CameraPayload(BaseModel):
     role: str = Field(default="hall", pattern="^(gate|hall)$")
     source_type: str = Field(default="webcam", pattern="^(webcam|simulated)$")
     source_ref: Optional[str] = ""
-    counting_line: Optional[Dict[str, float]] = None
+    counting_line: Optional[Dict[str, Any]] = None
     capacity: int = Field(default=50, ge=1, le=50000)
     density_alert: float = Field(default=0.66, ge=0.1, le=2.0)
     conf: float = Field(default=0.25, ge=0.05, le=0.95)
@@ -601,7 +609,7 @@ class CameraPatchPayload(BaseModel):
     role: Optional[str] = Field(default=None, pattern="^(gate|hall)$")
     source_type: Optional[str] = Field(default=None, pattern="^(webcam|simulated)$")
     source_ref: Optional[str] = None
-    counting_line: Optional[Dict[str, float]] = None
+    counting_line: Optional[Dict[str, Any]] = None
     capacity: Optional[int] = Field(default=None, ge=1, le=50000)
     density_alert: Optional[float] = Field(default=None, ge=0.1, le=2.0)
     conf: Optional[float] = Field(default=None, ge=0.05, le=0.95)
@@ -663,6 +671,14 @@ def serve_app():
     p = STATIC_DIR / "app.html"
     if not p.exists():
         return RedirectFallback(STATIC_DIR / "index.html")
+    return FileResponse(str(p))
+
+
+@app.get("/gate-display")
+def serve_gate_display():
+    p = STATIC_DIR / "gate_display.html"
+    if not p.exists():
+        return JSONResponse({"status": "Gate display page missing"}, status_code=404)
     return FileResponse(str(p))
 
 
@@ -731,7 +747,12 @@ def get_me(claims: Dict[str, Any] = Depends(get_current_claims)):
 
 @app.patch("/api/auth/settings")
 def update_settings(payload: CompanySettingsRequest, claims: Dict[str, Any] = Depends(get_current_claims)):
-    updated = db_update_company_settings(claims["company_id"], payload.model_dump(exclude_none=True))
+    cid = claims["company_id"]
+    before = db_get_company(cid) or {}
+    updated = db_update_company_settings(cid, payload.model_dump(exclude_none=True))
+    if payload.default_capacity is not None and before.get("default_capacity") != payload.default_capacity:
+        db_log_venue_audit(cid, claims.get("email", "admin"), "set_capacity", before.get("default_capacity"), payload.default_capacity, "Settings page")
+    evaluate_venue_capacity_alerts(cid, broadcast=True)
     return {"company": updated}
 
 
@@ -778,6 +799,33 @@ def get_simulated_camera_video(camera_id: str, claims: Dict[str, Any] = Depends(
     if not video_file:
         raise HTTPException(status_code=404, detail="Simulated camera video file missing.")
     return FileResponse(path=str(video_file), media_type="video/mp4", headers={"Accept-Ranges": "bytes"})
+
+
+@app.get("/api/cameras/{camera_id}/gate-events")
+def get_gate_events(camera_id: str, claims: Dict[str, Any] = Depends(get_current_claims)):
+    """Return timestamped IN/OUT crossing event log (with thumbnails) for a Gate camera."""
+    cam = db_get_camera(camera_id, claims["company_id"])
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found.")
+    sess = camera_manager._sessions.get(camera_id)
+    if sess and sess.analyzer.gate_counter is not None:
+        return {
+            "counts": sess.analyzer.gate_counter.get_counts(),
+            "events": list(reversed(sess.analyzer.gate_counter.event_log)),
+        }
+    return {"counts": (cam.get("latest_metrics") or {}).get("gate") or {"in": 0, "out": 0, "inside": 0}, "events": []}
+
+
+@app.get("/api/demo/ground-truth")
+def get_demo_ground_truth(claims: Dict[str, Any] = Depends(get_current_claims)):
+    """Return optional demo_videos/ground_truth.json for Gate calibration comparison."""
+    gt_file = DEMO_VIDEOS_DIR / "ground_truth.json"
+    if gt_file.exists():
+        try:
+            return {"present": True, "ground_truth": json.loads(gt_file.read_text(encoding="utf-8"))}
+        except Exception:
+            pass
+    return {"present": False, "ground_truth": {}}
 
 
 # -----------------------------------------------------------------------------
@@ -1592,6 +1640,136 @@ def analytics_summary_csv(claims: Dict[str, Any] = Depends(get_current_claims)):
         media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=crowdwatch_analytics_summary.csv"},
     )
+
+
+# -----------------------------------------------------------------------------
+# Live Venue Capacity Control & Read-Only Gate Display Endpoints (Part 4)
+# -----------------------------------------------------------------------------
+
+class VenueCapacityPayload(BaseModel):
+    capacity: int = Field(..., ge=1, le=50000)
+    mismatch_tolerance: Optional[int] = Field(default=None, ge=0, le=1000)
+    reason: str = ""
+
+
+class VenueAdjustPayload(BaseModel):
+    delta: int = Field(default=0, ge=-5000, le=5000)
+    starting_count: Optional[int] = Field(default=None, ge=0, le=50000)
+    reason: str = ""
+
+
+class VenueResetPayload(BaseModel):
+    reason: str = "Manual reset"
+
+
+class VenueSimGateInPayload(BaseModel):
+    count: int = Field(default=5, ge=1, le=500)
+
+
+@app.get("/api/venue/status")
+def get_venue_status(claims: Dict[str, Any] = Depends(get_current_claims)):
+    return db_get_venue_status(claims["company_id"])
+
+
+@app.get("/api/venue/capacity")
+def get_venue_capacity(claims: Dict[str, Any] = Depends(get_current_claims)):
+    st = db_get_venue_status(claims["company_id"])
+    return {"capacity": st["capacity"], "mismatch_tolerance": st["mismatch_tolerance"], "status": st}
+
+
+@app.put("/api/venue/capacity")
+def put_venue_capacity(payload: VenueCapacityPayload, claims: Dict[str, Any] = Depends(get_current_claims)):
+    cid = claims["company_id"]
+    db_set_venue_capacity(
+        cid,
+        capacity=payload.capacity,
+        actor_email=claims.get("email", "admin"),
+        reason=payload.reason,
+        mismatch_tolerance=payload.mismatch_tolerance,
+    )
+    st = evaluate_venue_capacity_alerts(cid, broadcast=True)
+    return {"venue": st}
+
+
+@app.post("/api/venue/adjust")
+def post_venue_adjust(payload: VenueAdjustPayload, claims: Dict[str, Any] = Depends(get_current_claims)):
+    cid = claims["company_id"]
+    db_adjust_venue_counts(
+        cid,
+        delta=payload.delta,
+        starting_count=payload.starting_count,
+        actor_email=claims.get("email", "admin"),
+        reason=payload.reason,
+    )
+    st = evaluate_venue_capacity_alerts(cid, broadcast=True)
+    return {"venue": st}
+
+
+@app.post("/api/venue/reset")
+def post_venue_reset(payload: VenueResetPayload = VenueResetPayload(), claims: Dict[str, Any] = Depends(get_current_claims)):
+    cid = claims["company_id"]
+    camera_manager.reset_gate_sessions(cid)
+    db_reset_venue_counts(cid, actor_email=claims.get("email", "admin"), reason=payload.reason)
+    st = evaluate_venue_capacity_alerts(cid, broadcast=True)
+    return {"venue": st}
+
+
+@app.post("/api/venue/simulate-gate-in")
+def post_venue_simulate_gate_in(payload: VenueSimGateInPayload = VenueSimGateInPayload(), claims: Dict[str, Any] = Depends(get_current_claims)):
+    """Simulate real gate IN crossings on the gate camera for live capacity demos."""
+    cid = claims["company_id"]
+    cams = db_list_cameras(cid)
+    gate_cam = next((c for c in cams if c.get("role") == "gate"), None)
+    if not gate_cam:
+        ensure_demo_cameras(cid, hall_capacity=12, force_demo_paths=False)
+        cams = db_list_cameras(cid)
+        gate_cam = next((c for c in cams if c.get("role") == "gate"), None)
+    if not gate_cam:
+        raise HTTPException(status_code=404, detail="No gate camera configured.")
+    metrics = dict(gate_cam.get("latest_metrics") or {})
+    g = dict(metrics.get("gate") or {"in": 0, "out": 0, "inside": 0, "net": 0})
+    g["in"] = int(g.get("in") or 0) + int(payload.count)
+    g["inside"] = max(0, g["in"] - int(g.get("out") or 0))
+    g["net"] = g["in"] - int(g.get("out") or 0)
+    metrics["gate"] = g
+    db_set_camera_runtime(gate_cam["id"], status="online", last_frame_at=utc_now_iso(), latest_metrics=metrics)
+    db_insert_occupancy_sample(
+        company_id=cid,
+        camera_id=gate_cam["id"],
+        headcount=int(metrics.get("count") or 0),
+        peak_density=float(metrics.get("peak_density") or 0.0),
+        median_speed=metrics.get("median_speed"),
+        gate_in=g["in"],
+        gate_out=int(g.get("out") or 0),
+        gate_inside=g["inside"],
+    )
+    db_log_venue_audit(cid, claims.get("email", "admin"), "simulate_gate_in", g["in"] - payload.count, g["in"], f"+{payload.count} simulated IN")
+    st = evaluate_venue_capacity_alerts(cid, camera_id=gate_cam["id"], broadcast=True)
+    return {"venue": st, "gate": g}
+
+
+@app.get("/api/venue/audit")
+def get_venue_audit(limit: int = 50, claims: Dict[str, Any] = Depends(get_current_claims)):
+    return {"audit": db_list_venue_audit(claims["company_id"], limit=limit)}
+
+
+@app.get("/api/venue/display")
+def get_venue_display(token: str = Query(..., min_length=8)):
+    comp = db_get_company_by_display_token(token)
+    if not comp:
+        raise HTTPException(status_code=404, detail="Invalid display token.")
+    st = db_get_venue_status(comp["id"])
+    return {
+        "company_name": st["company_name"],
+        "inside": st["inside"],
+        "capacity": st["capacity"],
+        "free": st["free"],
+        "over_by": st["over_by"],
+        "pct": st["pct"],
+        "state": st["state"],
+        "advisory_notice": st["advisory_notice"],
+        "updated_at": st["updated_at"],
+    }
 
 
 @app.get("/api/export")

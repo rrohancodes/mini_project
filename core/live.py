@@ -47,8 +47,10 @@ from core.db import (
     db_company_owns_upload,
     db_create_alert,
     db_get_camera,
+    db_get_venue_status,
     db_insert_occupancy_sample,
     db_list_cameras,
+    db_resolve_alerts_by_type,
     db_set_camera_runtime,
     utc_now_iso,
 )
@@ -169,6 +171,70 @@ class AlertPushHub:
 
 
 alert_hub = AlertPushHub()
+_venue_alert_cooldown: Dict[str, float] = {}
+
+
+def evaluate_venue_capacity_alerts(
+    company_id: str,
+    camera_id: Optional[str] = None,
+    broadcast: bool = True,
+) -> Dict[str, Any]:
+    """Evaluate venue-wide capacity state machine, create/auto-resolve alerts, and push WS status."""
+    venue = db_get_venue_status(company_id)
+    now_m = time.monotonic()
+    inside = venue["inside"]
+    cap = venue["capacity"]
+    state = venue["state"]
+
+    if state == "FULL":
+        over = venue["over_by"]
+        msg = (
+            f"Over capacity: {inside}/{cap} inside (Venue FULL)"
+            if over == 0
+            else f"Capacity exceeded by {over} ({inside}/{cap} inside)"
+        )
+        last_t = _venue_alert_cooldown.get(f"{company_id}:full", 0.0)
+        row = db_create_alert(
+            company_id=company_id,
+            camera_id=camera_id,
+            alert_type="over_capacity",
+            severity="critical",
+            message=msg,
+            source_name="Venue Capacity",
+            metadata={"inside": inside, "capacity": cap, "over_by": over},
+        )
+        created = not bool(row.get("deduplicated"))
+        if broadcast and (created or now_m - last_t >= ALERT_COOLDOWN_SECS):
+            _venue_alert_cooldown[f"{company_id}:full"] = now_m
+            alert_hub.broadcast_threadsafe(company_id, {"type": "alert" if created else "alert_updated", "alert": row})
+    elif state == "WARNING":
+        resolved_full = db_resolve_alerts_by_type(company_id, "over_capacity")
+        msg = f"Approaching capacity: {inside}/{cap} ({venue['pct']}%)"
+        last_t = _venue_alert_cooldown.get(f"{company_id}:warn", 0.0)
+        row = db_create_alert(
+            company_id=company_id,
+            camera_id=camera_id,
+            alert_type="capacity_warning",
+            severity="warning",
+            message=msg,
+            source_name="Venue Capacity",
+            metadata={"inside": inside, "capacity": cap, "pct": venue["pct"]},
+        )
+        created = not bool(row.get("deduplicated"))
+        if broadcast and (created or now_m - last_t >= ALERT_COOLDOWN_SECS):
+            _venue_alert_cooldown[f"{company_id}:warn"] = now_m
+            alert_hub.broadcast_threadsafe(company_id, {"type": "alert" if created else "alert_updated", "alert": row})
+        if broadcast and resolved_full > 0:
+            alert_hub.broadcast_threadsafe(company_id, {"type": "alerts_resolved", "alert_type": "over_capacity"})
+    else:
+        r1 = db_resolve_alerts_by_type(company_id, "over_capacity")
+        r2 = db_resolve_alerts_by_type(company_id, "capacity_warning")
+        if broadcast and (r1 > 0 or r2 > 0):
+            alert_hub.broadcast_threadsafe(company_id, {"type": "alerts_resolved", "alert_type": "over_capacity"})
+
+    if broadcast:
+        alert_hub.broadcast_threadsafe(company_id, {"type": "venue_status", "venue": venue})
+    return venue
 
 
 class CameraSession:
@@ -345,6 +411,8 @@ class CameraSession:
                 self.company_id,
                 {"type": "kpi", "summary": get_analytics_summary(self.company_id)},
             )
+            if self.role == "gate":
+                evaluate_venue_capacity_alerts(self.company_id, camera_id=self.camera_id, broadcast=True)
 
         return {
             "type": "telemetry",
@@ -364,6 +432,7 @@ class CameraSession:
             "pose_keypoints": res["pose_keypoints"],
             "density_grid": res["density_grid"],
             "gate": res["gate"],
+            "gate_trails": res.get("gate_trails", {}),
             "active_alerts": res["active_alerts"],
             "dropped_frames": dropped_frames,
             "oom_recovered": res["oom_recovered"],
@@ -384,6 +453,13 @@ class CameraSessionManager:
         with self._lock:
             for s in self._sessions.values():
                 s.analyzer.detector_fn = detector_fn
+
+    def reset_gate_sessions(self, company_id: str) -> None:
+        """Reset live GateCounter state for all gate cameras belonging to a company."""
+        with self._lock:
+            for s in self._sessions.values():
+                if s.company_id == company_id and s.analyzer.gate_counter is not None:
+                    s.analyzer.gate_counter = GateCounter.from_config(s.cam_cfg.get("counting_line"))
 
     def get_or_create_session(self, cam_cfg: Dict[str, Any], mock_mode: bool = False) -> CameraSession:
         cid = cam_cfg["id"]

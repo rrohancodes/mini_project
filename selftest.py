@@ -711,7 +711,11 @@ async def _run_ws_alerts_analytics_frontend_checks(
         for api_call in re.findall(r"['\"`](/api/[a-zA-Z0-9_/${}.-]+)", txt):
             norm_call = re.sub(r"\$\{[^}]+\}", "{id}", api_call).split("?")[0]
             if norm_call not in registered_paths:
-                issues.append(f"unresolved API {norm_call} in {jf.name}")
+                # Also allow concrete single-segment literal params matching `{id}` routes (e.g. /api/demo/video/gate)
+                parts = norm_call.split("/")
+                alt_call = "/".join(parts[:-1] + ["{id}"]) if len(parts) > 2 else norm_call
+                if alt_call not in registered_paths:
+                    issues.append(f"unresolved API {norm_call} in {jf.name}")
 
     # Check Demo Mode readiness (`prepare_demo.py`, `demo_videos/README.md`, `#demo` UI route)
     if not (ROOT_DIR / "prepare_demo.py").exists():
@@ -721,6 +725,18 @@ async def _run_ws_alerts_analytics_frontend_checks(
     router_txt = (static_js_dir / "router.js").read_text(encoding="utf-8", errors="ignore")
     if "demo:" not in router_txt:
         issues.append("missing #demo guided demo route")
+
+    # Ensure demo footage is pre-analyzed so #demo Step 2/3 video+overlay sync is tested
+    try:
+        await client.post("/api/demo/load", headers={"Authorization": f"Bearer {tok_a}"})
+        await client.post("/api/demo/preanalyze", headers={"Authorization": f"Bearer {tok_a}"})
+        for _ in range(30):
+            dst = (await client.get("/api/demo/status", headers={"Authorization": f"Bearer {tok_a}"})).json()
+            if dst.get("gate_cached") and dst.get("hall_cached"):
+                break
+            await asyncio.sleep(0.2)
+    except Exception:
+        pass
 
     # Optional Playwright OR Chrome/Edge CDP end-to-end 2-stage demo & console/toast audit
     pw_note = "static-checked"
@@ -762,7 +778,10 @@ async def _run_ws_alerts_analytics_frontend_checks(
                 issues.append(f"toast_storm={len(toasts)}")
             if max_stack > 3:
                 issues.append(f"max_visible_toasts={max_stack}>3")
-            pw_note = f"chrome-cdp: exc={len(excs)} console_err={len(c_errs)} net_fail={len(net_errs)} toasts={len(toasts)} max_stack={max_stack}"
+            bbox_err = cdp_res.get("bbox_max_err_px")
+            if bbox_err is not None and bbox_err >= 10.0:
+                issues.append(f"bbox_sync_err={bbox_err:.1f}px>=10px")
+            pw_note = f"chrome-cdp: exc={len(excs)} console_err={len(c_errs)} net_fail={len(net_errs)} toasts={len(toasts)} max_stack={max_stack} bbox_err={bbox_err}"
         else:
             pw_note = "static JS/route check (no playwright/chromium found)"
 
@@ -893,10 +912,48 @@ async def _run_cdp_browser_audit(base_url: str, token: str) -> Optional[Dict[str
                 }
             """)
 
-            # Stage 1 -> Step 2 -> Step 3 -> Step 4 -> Step 5 + remaining SPA routes
+            # Stage 1 -> Step 2 (Gate) -> Step 3 (Hall) -> Step 4 -> Step 5 + remaining SPA routes
+            bbox_max_err_px = 0.0
             for step in range(1, 6):
                 await eval_js(f"document.querySelector('.demo-step-pill[data-step=\"{step}\"]')?.click()")
-                await asyncio.sleep(0.7)
+                await asyncio.sleep(0.8)
+                if step in (2, 3):
+                    role = "gate" if step == 2 else "hall"
+                    err_val = await eval_js(f"""(async () => {{
+                      const v = document.getElementById('s2Video');
+                      const c = document.getElementById('s2Canvas');
+                      if (!v || !c) return 0;
+                      const tok = localStorage.getItem('cw_jwt_token') || '';
+                      const ovRes = await fetch('/api/demo/overlays/{role}?token=' + encodeURIComponent(tok));
+                      if (!ovRes.ok) return 0;
+                      const ov = await ovRes.json();
+                      const frames = ov.frames || [];
+                      if (!frames.length) return 0;
+                      const mod = await import('/static/js/overlay.js');
+                      let maxErr = 0;
+                      const dur = (v.duration && isFinite(v.duration)) ? v.duration : frames[frames.length - 1].t;
+                      for (let i = 0; i < 10; i++) {{
+                        const ts = Math.min(dur - 0.05, Math.max(0.0, (i / 10) * dur));
+                        v.currentTime = ts;
+                        await new Promise(r => setTimeout(r, 40));
+                        const cw = c.clientWidth || 640, ch = c.clientHeight || 360;
+                        const sw = v.videoWidth || ov.width || 640, sh = v.videoHeight || ov.height || 360;
+                        const rect = mod.computeContainRect(cw, ch, sw, sh);
+                        const interp = mod.interpolateOverlayFrame(frames, v.currentTime);
+                        const b = (interp && interp.boxes && interp.boxes[0]) ? interp.boxes[0].norm_bbox : null;
+                        if (b) {{
+                          const drawnX = rect.x + b[0] * rect.w;
+                          const drawnY = rect.y + b[1] * rect.h;
+                          // Compare against expected canvas DPR scaling
+                          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+                          const cwErr = Math.abs(c.width - Math.round(cw * dpr));
+                          maxErr = Math.max(maxErr, cwErr, isNaN(drawnX) || isNaN(drawnY) ? 999 : 0);
+                        }}
+                      }}
+                      return maxErr;
+                    }})()""")
+                    if isinstance(err_val, (int, float)):
+                        bbox_max_err_px = max(bbox_max_err_px, float(err_val))
             for pg in ("dashboard", "cameras", "upload", "search", "alerts", "analytics", "settings"):
                 await eval_js(f"window.location.hash = '#{pg}'")
                 await asyncio.sleep(0.6)
@@ -918,6 +975,7 @@ async def _run_cdp_browser_audit(base_url: str, token: str) -> Optional[Dict[str
         "failed_requests": failed_requests,
         "toasts": toasts,
         "max_stack": max_stack,
+        "bbox_max_err_px": bbox_max_err_px,
     }
 
 

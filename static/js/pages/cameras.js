@@ -3,25 +3,28 @@
  * Matches Design Image 4: Camera roster on left, role toggle (`Gate`/`Hall`), source selector,
  * draggable normalized counting-line preview with IN direction flip, sliders, and Save & Start.
  */
-import { apiFetch, escapeHtml, showToast } from '../api.js';
+import { apiFetch, escapeHtml, showToast, withToken } from '../api.js';
 import { listVideoInputDevices } from '../camera.js';
-import { drawCountingLine } from '../overlay.js';
+import { computeContainRect, drawCountingLine } from '../overlay.js';
 
 export async function mountCameras(container) {
   let cameras = [];
   let historyJobs = [];
   let devices = [];
+  let groundTruth = {};
   let selectedId = null;
 
   async function refreshData() {
-    const [camRes, histRes, devList] = await Promise.all([
+    const [camRes, histRes, devList, gtRes] = await Promise.all([
       apiFetch('/api/cameras'),
       apiFetch('/api/history').catch(() => []),
       listVideoInputDevices(),
+      apiFetch('/api/demo/ground-truth').catch(() => ({})),
     ]);
     cameras = camRes.cameras || [];
     historyJobs = Array.isArray(histRes) ? histRes.filter((j) => j.status === 'done') : [];
     devices = devList || [];
+    groundTruth = gtRes?.ground_truth || {};
     if (!selectedId && cameras.length) selectedId = cameras[0].id;
   }
 
@@ -124,14 +127,46 @@ export async function mountCameras(container) {
             </div>
           </div>
 
-          <!-- Draggable Counting Line Canvas (Gate role) -->
+          <!-- Calibrate Gate Tool (Gate role) -->
           <div id="lineEditorWrap" style="display:${draft.role === 'gate' ? 'block' : 'none'};">
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
-              <span style="font-size:0.8rem;color:var(--text-secondary);">Drag P1 / P2 endpoints to place virtual counting line</span>
-              <button type="button" id="flipDirBtn" class="cw-pill">Flip IN Arrow</button>
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:0.84rem;">Calibrate Gate (drag P1 / P2 over video)</strong>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <label style="font-size:0.76rem;color:var(--text-secondary);display:flex;align-items:center;gap:4px;cursor:pointer;">
+                  <input id="calMirrorChk" type="checkbox" ${draft.counting_line?.mirrored ? 'checked' : ''}/> Mirrored webcam
+                </label>
+                <button type="button" id="flipDirBtn" class="cw-pill">Flip IN Arrow</button>
+              </div>
             </div>
             <div style="position:relative;aspect-ratio:16/9;background:#111212;border-radius:14px;overflow:hidden;border:1px solid var(--border-subtle);">
-              <canvas id="lineEditorCanvas" width="480" height="270" style="width:100%;height:100%;cursor:crosshair;display:block;"></canvas>
+              <video id="calGateVideo" muted loop playsinline autoplay style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;" src="${draft.id && draft.source_type === 'simulated' ? withToken(`/api/cameras/${draft.id}/video`) : withToken('/api/demo/video/gate')}"></video>
+              <canvas id="lineEditorCanvas" width="480" height="270" style="position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;display:block;z-index:2;"></canvas>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px;">
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:0.74rem;color:var(--text-secondary);"><span>Hysteresis band</span><strong id="calHystVal">${Number(draft.counting_line?.hysteresis ?? 0.025).toFixed(3)}</strong></div>
+                <input id="calHystSlider" type="range" min="0.01" max="0.08" step="0.005" value="${draft.counting_line?.hysteresis ?? 0.025}" class="cw-slider"/>
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:0.74rem;color:var(--text-secondary);"><span>Confirm frames (N)</span><strong id="calConfNVal">${draft.counting_line?.confirm_frames ?? 2}</strong></div>
+                <input id="calConfNSlider" type="range" min="1" max="6" step="1" value="${draft.counting_line?.confirm_frames ?? 2}" class="cw-slider"/>
+              </div>
+            </div>
+
+            <!-- Gate Debug & Manual Comparison Panel -->
+            <div class="cw-card" style="padding:12px;margin-top:10px;background:var(--bg-inset);">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <strong style="font-size:0.8rem;">Compare with manual count &amp; Event Log</strong>
+                <button type="button" id="calRefreshLogBtn" class="cw-pill" style="padding:3px 10px;font-size:0.72rem;">Refresh Log</button>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;align-items:end;font-size:0.76rem;">
+                <div><label style="color:var(--text-muted);">Real IN</label><input id="calRealIn" type="number" min="0" class="cw-input" style="padding:6px 8px;" value="${groundTruth.gate_in ?? ''}" placeholder="e.g. 8"/></div>
+                <div><label style="color:var(--text-muted);">Real OUT</label><input id="calRealOut" type="number" min="0" class="cw-input" style="padding:6px 8px;" value="${groundTruth.gate_out ?? ''}" placeholder="e.g. 9"/></div>
+                <div id="calErrSummary" style="font-size:0.75rem;color:var(--text-secondary);">Enter real IN/OUT to compare</div>
+              </div>
+              <div id="calEventLogBox" style="margin-top:8px;max-height:110px;overflow-y:auto;font-size:0.74rem;color:var(--text-secondary);">
+                No crossings logged yet.
+              </div>
             </div>
           </div>
 
@@ -218,21 +253,19 @@ export async function mountCameras(container) {
       paintLineEditor();
     });
 
-    // Interactive endpoint dragging on counting line canvas
+    // Interactive endpoint dragging on transparent calibration canvas over gate video
     const c = document.getElementById('lineEditorCanvas');
+    const calVid = document.getElementById('calGateVideo');
     if (c) {
       let draggingPt = null;
       const paintLineEditor = () => {
         const ctx = c.getContext('2d');
-        ctx.fillStyle = '#121314';
-        ctx.fillRect(0, 0, c.width, c.height);
-        ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-        ctx.lineWidth = 1;
-        for (let x = 0; x < c.width; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, c.height); ctx.stroke(); }
-        for (let y = 0; y < c.height; y += 45) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(c.width, y); ctx.stroke(); }
-        drawCountingLine(ctx, { x: 0, y: 0, w: c.width, h: c.height }, draft.counting_line, true);
+        ctx.clearRect(0, 0, c.width, c.height);
+        const rect = computeContainRect(c.width, c.height, calVid?.videoWidth || 640, calVid?.videoHeight || 360);
+        drawCountingLine(ctx, rect, draft.counting_line, true);
       };
       window._cwPaintLine = paintLineEditor;
+      calVid?.addEventListener('loadedmetadata', paintLineEditor);
       paintLineEditor();
 
       const getNormPos = (evt) => {
@@ -263,6 +296,56 @@ export async function mountCameras(container) {
       });
       c.addEventListener('pointerup', () => { draggingPt = null; });
     }
+
+    document.getElementById('calMirrorChk')?.addEventListener('change', (e) => {
+      draft.counting_line.mirrored = e.target.checked;
+      paintLineEditor();
+    });
+    document.getElementById('calHystSlider')?.addEventListener('input', (e) => {
+      draft.counting_line.hysteresis = parseFloat(e.target.value);
+      document.getElementById('calHystVal').textContent = draft.counting_line.hysteresis.toFixed(3);
+      paintLineEditor();
+    });
+    document.getElementById('calConfNSlider')?.addEventListener('input', (e) => {
+      draft.counting_line.confirm_frames = parseInt(e.target.value, 10);
+      document.getElementById('calConfNVal').textContent = draft.counting_line.confirm_frames;
+    });
+
+    async function refreshCalEvents() {
+      if (!draft.id || draft.role !== 'gate') return;
+      const box = document.getElementById('calEventLogBox');
+      const errBox = document.getElementById('calErrSummary');
+      if (!box) return;
+      try {
+        const res = await apiFetch(`/api/cameras/${draft.id}/gate-events`);
+        const cnt = res.counts || { in: 0, out: 0, inside: 0 };
+        const rIn = parseInt(document.getElementById('calRealIn')?.value || '', 10);
+        const rOut = parseInt(document.getElementById('calRealOut')?.value || '', 10);
+        if (errBox) {
+          if (!Number.isNaN(rIn) || !Number.isNaN(rOut)) {
+            const eIn = Number.isNaN(rIn) ? '--' : (cnt.in - rIn);
+            const eOut = Number.isNaN(rOut) ? '--' : (cnt.out - rOut);
+            errBox.innerHTML = `Detected <strong>${cnt.in}/${cnt.out}</strong> · Err IN: <strong>${eIn}</strong>, OUT: <strong>${eOut}</strong>`;
+          } else {
+            errBox.innerHTML = `Detected IN: <strong>${cnt.in}</strong> · OUT: <strong>${cnt.out}</strong>`;
+          }
+        }
+        const evs = res.events || [];
+        box.innerHTML = evs.length
+          ? evs.slice(0, 20).map((ev) => `
+            <div style="display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border-subtle);">
+              ${ev.thumbnail_b64 ? `<img src="data:image/jpeg;base64,${ev.thumbnail_b64}" style="width:24px;height:32px;object-fit:cover;border-radius:4px;"/>` : ''}
+              <span class="cw-badge ${ev.direction === 'IN' ? 'badge-ok' : 'badge-warn'}" style="padding:2px 6px;">${ev.direction}</span>
+              <span>ID:${ev.track_id} @ ${ev.time_s}s</span>
+              <span style="color:var(--text-muted);">(${ev.pos?.[0]}, ${ev.pos?.[1]})</span>
+            </div>`).join('')
+          : 'No crossings logged yet.';
+      } catch {}
+    }
+    document.getElementById('calRefreshLogBtn')?.addEventListener('click', refreshCalEvents);
+    document.getElementById('calRealIn')?.addEventListener('input', refreshCalEvents);
+    document.getElementById('calRealOut')?.addEventListener('input', refreshCalEvents);
+    if (draft.id && draft.role === 'gate') refreshCalEvents();
 
     document.getElementById('saveStartCamBtn')?.addEventListener('click', async () => {
       const payload = {

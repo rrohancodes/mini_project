@@ -45,10 +45,13 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 id TEXT PRIMARY KEY,
                 name TEXT UNIQUE NOT NULL,
                 slug TEXT UNIQUE NOT NULL,
-                default_capacity INTEGER DEFAULT 500,
+                default_capacity INTEGER DEFAULT 43,
                 default_density_alert REAL DEFAULT 0.66,
                 default_conf REAL DEFAULT 0.15,
                 default_fall_sensitivity REAL DEFAULT 0.60,
+                starting_count INTEGER DEFAULT 0,
+                mismatch_tolerance INTEGER DEFAULT 3,
+                display_token TEXT,
                 created_at TEXT NOT NULL
             )
         """)
@@ -175,6 +178,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 camera_id TEXT,
                 job_id TEXT,
                 source_name TEXT NOT NULL DEFAULT '',
+                source_role TEXT NOT NULL DEFAULT '',
                 track_id INTEGER NOT NULL,
                 timestamp_s REAL DEFAULT 0.0,
                 wall_time TEXT NOT NULL,
@@ -185,7 +189,29 @@ def init_db(db_path: Optional[Path] = None) -> None:
             )
         """)
 
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS venue_audit_log (
+                id TEXT PRIMARY KEY,
+                company_id TEXT NOT NULL,
+                actor_email TEXT,
+                action TEXT NOT NULL,
+                old_value TEXT,
+                new_value TEXT,
+                reason TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE
+            )
+        """)
+
         # Non-destructive column migrations for existing pre-multitenant crowd.db files
+        comp_cols = _table_columns(cur, "companies")
+        for col, ddl in [
+            ("starting_count", "INTEGER DEFAULT 0"),
+            ("mismatch_tolerance", "INTEGER DEFAULT 3"),
+            ("display_token", "TEXT"),
+        ]:
+            if col not in comp_cols:
+                cur.execute(f"ALTER TABLE companies ADD COLUMN {col} {ddl}")
         job_cols = _table_columns(cur, "jobs")
         migrations_jobs = [
             ("company_id", "TEXT DEFAULT 'demo'"),
@@ -212,14 +238,18 @@ def init_db(db_path: Optional[Path] = None) -> None:
             cur.execute("ALTER TABLE alerts ADD COLUMN last_seen_at TEXT")
             cur.execute("UPDATE alerts SET last_seen_at = created_at WHERE last_seen_at IS NULL")
 
+        pi_cols = _table_columns(cur, "people_index")
+        if "source_role" not in pi_cols:
+            cur.execute("ALTER TABLE people_index ADD COLUMN source_role TEXT NOT NULL DEFAULT ''")
+
         # Ensure `demo` company exists FIRST before backfilling legacy rows
         now = utc_now_iso()
         cur.execute(
             """
-            INSERT OR IGNORE INTO companies (id, name, slug, default_capacity, default_density_alert, default_conf, default_fall_sensitivity, created_at)
-            VALUES ('demo', 'CrowdWatch Demo Venue', 'demo', 50, 0.66, 0.25, 0.60, ?)
+            INSERT OR IGNORE INTO companies (id, name, slug, default_capacity, default_density_alert, default_conf, default_fall_sensitivity, starting_count, mismatch_tolerance, display_token, created_at)
+            VALUES ('demo', 'CrowdWatch Demo Venue', 'demo', 43, 0.66, 0.25, 0.60, 0, 3, ?, ?)
             """,
-            (now,),
+            (uuid.uuid4().hex, now),
         )
         cur.execute("UPDATE jobs SET company_id = 'demo' WHERE company_id IS NULL OR company_id = ''")
         cur.execute("UPDATE alert_events SET company_id = 'demo' WHERE company_id IS NULL OR company_id = ''")
@@ -284,12 +314,13 @@ def db_create_company_and_user(
 
         company_id = uuid.uuid4().hex[:12]
         user_id = uuid.uuid4().hex[:12]
+        display_tok = uuid.uuid4().hex
         cur.execute(
             """
-            INSERT INTO companies (id, name, slug, default_capacity, default_density_alert, default_conf, default_fall_sensitivity, created_at)
-            VALUES (?, ?, ?, 500, 0.66, 0.25, 0.60, ?)
+            INSERT INTO companies (id, name, slug, default_capacity, default_density_alert, default_conf, default_fall_sensitivity, starting_count, mismatch_tolerance, display_token, created_at)
+            VALUES (?, ?, ?, 43, 0.66, 0.25, 0.60, 0, 3, ?, ?)
             """,
-            (company_id, company_name.strip(), slug, now),
+            (company_id, company_name.strip(), slug, display_tok, now),
         )
         cur.execute(
             """
@@ -808,6 +839,249 @@ def db_list_alerts(
         return out
 
 
+# ---------------------------------------------------------------------------
+# Venue Capacity Control & Audit Helpers (Part 4)
+# ---------------------------------------------------------------------------
+
+def db_log_venue_audit(
+    company_id: str,
+    actor_email: str,
+    action: str,
+    old_value: Any,
+    new_value: Any,
+    reason: str = "",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    now = utc_now_iso()
+    entry_id = uuid.uuid4().hex[:12]
+    with db_lock:
+        conn = get_db_connection(db_path)
+        conn.execute(
+            """
+            INSERT INTO venue_audit_log (id, company_id, actor_email, action, old_value, new_value, reason, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (entry_id, company_id, actor_email, action, str(old_value), str(new_value), reason or "", now),
+        )
+        conn.commit()
+        row = dict(conn.execute("SELECT * FROM venue_audit_log WHERE id = ?", (entry_id,)).fetchone())
+        conn.close()
+        return row
+
+
+def db_list_venue_audit(company_id: str, limit: int = 50, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    with db_lock:
+        conn = get_db_connection(db_path)
+        rows = conn.execute(
+            "SELECT * FROM venue_audit_log WHERE company_id = ? ORDER BY created_at DESC LIMIT ?",
+            (company_id, int(limit)),
+        ).fetchall()
+        conn.close()
+        return [dict(r) for r in rows]
+
+
+def db_get_or_create_display_token(company_id: str, db_path: Optional[Path] = None) -> str:
+    with db_lock:
+        conn = get_db_connection(db_path)
+        row = conn.execute("SELECT display_token FROM companies WHERE id = ?", (company_id,)).fetchone()
+        tok = row["display_token"] if row and row["display_token"] else ""
+        if not tok:
+            tok = uuid.uuid4().hex
+            conn.execute("UPDATE companies SET display_token = ? WHERE id = ?", (tok, company_id))
+            conn.commit()
+        conn.close()
+        return tok
+
+
+def db_get_company_by_display_token(token: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    if not token:
+        return None
+    with db_lock:
+        conn = get_db_connection(db_path)
+        row = conn.execute("SELECT * FROM companies WHERE display_token = ?", (token.strip(),)).fetchone()
+        conn.close()
+        return dict(row) if row else None
+
+
+def db_get_venue_status(company_id: str, db_path: Optional[Path] = None) -> Dict[str, Any]:
+    with db_lock:
+        conn = get_db_connection(db_path)
+        comp = conn.execute("SELECT * FROM companies WHERE id = ?", (company_id,)).fetchone()
+        if not comp:
+            conn.close()
+            raise ValueError("Company not found")
+        comp_d = dict(comp)
+        if not comp_d.get("display_token"):
+            tok = uuid.uuid4().hex
+            conn.execute("UPDATE companies SET display_token = ? WHERE id = ?", (tok, company_id))
+            conn.commit()
+            comp_d["display_token"] = tok
+
+        cams = conn.execute("SELECT id, name, role, latest_metrics_json, status FROM cameras WHERE company_id = ?", (company_id,)).fetchall()
+        conn.close()
+
+    capacity = max(1, int(comp_d.get("default_capacity") or 43))
+    starting_count = int(comp_d.get("starting_count") or 0)
+    mismatch_tol = max(0, int(comp_d.get("mismatch_tolerance") if comp_d.get("mismatch_tolerance") is not None else 3))
+
+    gate_in = 0
+    gate_out = 0
+    hall_headcount: Optional[int] = None
+    for c in cams:
+        try:
+            m = json.loads(c["latest_metrics_json"] or "{}")
+        except Exception:
+            m = {}
+        role = (c["role"] or "").lower()
+        if role == "gate":
+            g = m.get("gate") or {}
+            gate_in += int(g.get("in") or 0)
+            gate_out += int(g.get("out") or 0)
+        elif role == "hall":
+            if m.get("count") is not None:
+                hall_headcount = (hall_headcount or 0) + int(m.get("count") or 0)
+
+    inside = max(0, starting_count + gate_in - gate_out)
+    free = max(0, capacity - inside)
+    over_by = max(0, inside - capacity)
+    pct = round((inside / max(1, capacity)) * 100.0, 1)
+    if inside >= capacity:
+        state = "FULL"
+    elif pct >= 80.0:
+        state = "WARNING"
+    else:
+        state = "NORMAL"
+
+    mismatch_flag = hall_headcount is not None and abs(inside - hall_headcount) > mismatch_tol
+    mismatch_diff = (inside - hall_headcount) if hall_headcount is not None else 0
+
+    return {
+        "company_id": company_id,
+        "company_name": comp_d.get("name", "Venue"),
+        "capacity": capacity,
+        "starting_count": starting_count,
+        "gate_in": gate_in,
+        "gate_out": gate_out,
+        "inside": inside,
+        "free": free,
+        "over_by": over_by,
+        "pct": pct,
+        "state": state,
+        "hall_headcount": hall_headcount,
+        "mismatch_tolerance": mismatch_tol,
+        "mismatch_flag": mismatch_flag,
+        "mismatch_diff": mismatch_diff,
+        "display_token": comp_d.get("display_token"),
+        "advisory_notice": "Advisory only: alerts and signage do not physically block entry.",
+        "updated_at": utc_now_iso(),
+    }
+
+
+def db_set_venue_capacity(
+    company_id: str,
+    capacity: int,
+    actor_email: str = "system",
+    reason: str = "",
+    mismatch_tolerance: Optional[int] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    cap = max(1, int(capacity))
+    with db_lock:
+        conn = get_db_connection(db_path)
+        row = conn.execute("SELECT default_capacity, mismatch_tolerance FROM companies WHERE id = ?", (company_id,)).fetchone()
+        if not row:
+            conn.close()
+            raise ValueError("Company not found")
+        old_cap = int(row["default_capacity"] or 43)
+        if mismatch_tolerance is not None:
+            conn.execute(
+                "UPDATE companies SET default_capacity = ?, mismatch_tolerance = ? WHERE id = ?",
+                (cap, max(0, int(mismatch_tolerance)), company_id),
+            )
+        else:
+            conn.execute("UPDATE companies SET default_capacity = ? WHERE id = ?", (cap, company_id))
+        conn.commit()
+        conn.close()
+    db_log_venue_audit(company_id, actor_email, "set_capacity", old_cap, cap, reason or "Capacity updated", db_path=db_path)
+    return db_get_venue_status(company_id, db_path=db_path)
+
+
+def db_adjust_venue_counts(
+    company_id: str,
+    delta: int = 0,
+    starting_count: Optional[int] = None,
+    actor_email: str = "system",
+    reason: str = "",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    before = db_get_venue_status(company_id, db_path=db_path)
+    net_gate = before["gate_in"] - before["gate_out"]
+    if starting_count is not None:
+        new_start = max(0, int(starting_count))
+        action = "set_starting_count"
+        old_v, new_v = before["starting_count"], new_start
+    else:
+        target_inside = max(0, before["inside"] + int(delta))
+        new_start = target_inside - net_gate
+        action = "manual_adjust"
+        old_v, new_v = before["inside"], target_inside
+
+    with db_lock:
+        conn = get_db_connection(db_path)
+        conn.execute("UPDATE companies SET starting_count = ? WHERE id = ?", (new_start, company_id))
+        conn.commit()
+        conn.close()
+
+    db_log_venue_audit(company_id, actor_email, action, old_v, new_v, reason or f"delta={delta}", db_path=db_path)
+    return db_get_venue_status(company_id, db_path=db_path)
+
+
+def db_reset_venue_counts(
+    company_id: str,
+    actor_email: str = "system",
+    reason: str = "Manual reset",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    before = db_get_venue_status(company_id, db_path=db_path)
+    with db_lock:
+        conn = get_db_connection(db_path)
+        conn.execute("UPDATE companies SET starting_count = 0 WHERE id = ?", (company_id,))
+        cams = conn.execute("SELECT id, latest_metrics_json FROM cameras WHERE company_id = ? AND role = 'gate'", (company_id,)).fetchall()
+        for c in cams:
+            try:
+                m = json.loads(c["latest_metrics_json"] or "{}")
+            except Exception:
+                m = {}
+            m["gate"] = {"in": 0, "out": 0, "inside": 0, "net": 0}
+            conn.execute("UPDATE cameras SET latest_metrics_json = ? WHERE id = ?", (json.dumps(m), c["id"]))
+        conn.commit()
+        conn.close()
+    db_log_venue_audit(company_id, actor_email, "reset_counts", before["inside"], 0, reason, db_path=db_path)
+    return db_get_venue_status(company_id, db_path=db_path)
+
+
+def db_resolve_alerts_by_type(
+    company_id: str,
+    alert_type: str,
+    db_path: Optional[Path] = None,
+) -> int:
+    now = utc_now_iso()
+    with db_lock:
+        conn = get_db_connection(db_path)
+        cur = conn.execute(
+            """
+            UPDATE alerts
+            SET status = 'resolved', updated_at = ?
+            WHERE company_id = ? AND alert_type = ? AND status != 'resolved'
+            """,
+            (now, company_id, alert_type),
+        )
+        conn.commit()
+        n = cur.rowcount
+        conn.close()
+        return int(n)
+
+
 def db_update_alert_status(alert_id: str, company_id: str, new_status: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     now = utc_now_iso()
     with db_lock:
@@ -902,6 +1176,7 @@ def db_insert_person_entry(
     thumbnail_path: str,
     camera_id: Optional[str] = None,
     job_id: Optional[str] = None,
+    source_role: str = "",
     mock_tags: str = "",
     db_path: Optional[Path] = None,
 ) -> int:
@@ -909,8 +1184,8 @@ def db_insert_person_entry(
         conn = get_db_connection(db_path)
         cur = conn.execute(
             """
-            INSERT INTO people_index (vector_id, company_id, source_type, camera_id, job_id, source_name, track_id, timestamp_s, wall_time, bbox_json, thumbnail_path, mock_tags)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO people_index (vector_id, company_id, source_type, camera_id, job_id, source_name, source_role, track_id, timestamp_s, wall_time, bbox_json, thumbnail_path, mock_tags)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 int(vector_id),
@@ -919,6 +1194,7 @@ def db_insert_person_entry(
                 camera_id,
                 job_id,
                 source_name,
+                source_role,
                 int(track_id),
                 float(timestamp_s),
                 wall_time,
@@ -933,6 +1209,35 @@ def db_insert_person_entry(
         return int(rid)
 
 
+def db_clear_people_for_source(
+    company_id: str,
+    *,
+    camera_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    source_role: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> int:
+    """Remove stale `people_index` rows for a camera/job/role prior to re-indexing."""
+    clauses = ["company_id = ?"]
+    params: List[Any] = [company_id]
+    if camera_id:
+        clauses.append("camera_id = ?")
+        params.append(camera_id)
+    elif job_id:
+        clauses.append("job_id = ?")
+        params.append(job_id)
+    elif source_role:
+        clauses.append("source_role = ?")
+        params.append(source_role)
+    with db_lock:
+        conn = get_db_connection(db_path)
+        cur = conn.execute(f"DELETE FROM people_index WHERE {' AND '.join(clauses)}", params)
+        conn.commit()
+        n = cur.rowcount
+        conn.close()
+        return int(n)
+
+
 def db_get_people_for_company(
     company_id: str,
     source_filter: Optional[str] = None,
@@ -941,10 +1246,14 @@ def db_get_people_for_company(
 ) -> List[Dict[str, Any]]:
     clauses = ["company_id = ?"]
     params: List[Any] = [company_id]
-    if source_filter in ("live", "camera"):
+    sf = (source_filter or "").strip().lower()
+    if sf in ("live", "camera"):
         clauses.append("source_type = 'camera'")
-    elif source_filter in ("uploaded", "job"):
+    elif sf in ("uploaded", "job"):
         clauses.append("source_type = 'job'")
+    elif sf in ("gate", "hall"):
+        clauses.append("(LOWER(source_role) = ? OR LOWER(source_name) LIKE ?)")
+        params.extend([sf, f"%{sf}%"])
     if vector_ids is not None:
         if not vector_ids:
             return []
@@ -966,3 +1275,246 @@ def db_get_people_for_company(
                 d["bbox"] = [0, 0, 0, 0]
             out.append(d)
         return out
+
+
+# ---------------------------------------------------------------------------
+# Venue Capacity Control & Audit Helpers (Part 4)
+# ---------------------------------------------------------------------------
+
+def db_log_venue_audit(
+    company_id: str,
+    actor_email: str,
+    action: str,
+    old_value: Any,
+    new_value: Any,
+    reason: str = "",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    now = utc_now_iso()
+    entry_id = uuid.uuid4().hex[:12]
+    with db_lock:
+        conn = get_db_connection(db_path)
+        conn.execute(
+            """
+            INSERT INTO venue_audit_log (id, company_id, actor_email, action, old_value, new_value, reason, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (entry_id, company_id, actor_email, action, str(old_value), str(new_value), reason or "", now),
+        )
+        conn.commit()
+        row = dict(conn.execute("SELECT * FROM venue_audit_log WHERE id = ?", (entry_id,)).fetchone())
+        conn.close()
+        return row
+
+
+def db_list_venue_audit(company_id: str, limit: int = 50, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    with db_lock:
+        conn = get_db_connection(db_path)
+        rows = conn.execute(
+            "SELECT * FROM venue_audit_log WHERE company_id = ? ORDER BY created_at DESC LIMIT ?",
+            (company_id, int(limit)),
+        ).fetchall()
+        conn.close()
+        return [dict(r) for r in rows]
+
+
+def db_get_or_create_display_token(company_id: str, db_path: Optional[Path] = None) -> str:
+    with db_lock:
+        conn = get_db_connection(db_path)
+        row = conn.execute("SELECT display_token FROM companies WHERE id = ?", (company_id,)).fetchone()
+        tok = row["display_token"] if row and row["display_token"] else ""
+        if not tok:
+            tok = uuid.uuid4().hex
+            conn.execute("UPDATE companies SET display_token = ? WHERE id = ?", (tok, company_id))
+            conn.commit()
+        conn.close()
+        return tok
+
+
+def db_get_company_by_display_token(token: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    if not token:
+        return None
+    with db_lock:
+        conn = get_db_connection(db_path)
+        row = conn.execute("SELECT * FROM companies WHERE display_token = ?", (token.strip(),)).fetchone()
+        conn.close()
+        return dict(row) if row else None
+
+
+def db_get_venue_status(company_id: str, db_path: Optional[Path] = None) -> Dict[str, Any]:
+    with db_lock:
+        conn = get_db_connection(db_path)
+        comp = conn.execute("SELECT * FROM companies WHERE id = ?", (company_id,)).fetchone()
+        if not comp:
+            conn.close()
+            raise ValueError("Company not found")
+        comp_d = dict(comp)
+        if not comp_d.get("display_token"):
+            tok = uuid.uuid4().hex
+            conn.execute("UPDATE companies SET display_token = ? WHERE id = ?", (tok, company_id))
+            conn.commit()
+            comp_d["display_token"] = tok
+
+        cams = conn.execute("SELECT id, name, role, latest_metrics_json, status FROM cameras WHERE company_id = ?", (company_id,)).fetchall()
+        conn.close()
+
+    capacity = max(1, int(comp_d.get("default_capacity") or 43))
+    starting_count = int(comp_d.get("starting_count") or 0)
+    mismatch_tol = max(0, int(comp_d.get("mismatch_tolerance") if comp_d.get("mismatch_tolerance") is not None else 3))
+
+    gate_in = 0
+    gate_out = 0
+    hall_headcount: Optional[int] = None
+    for c in cams:
+        try:
+            m = json.loads(c["latest_metrics_json"] or "{}")
+        except Exception:
+            m = {}
+        role = (c["role"] or "").lower()
+        if role == "gate":
+            g = m.get("gate") or {}
+            gate_in += int(g.get("in") or 0)
+            gate_out += int(g.get("out") or 0)
+        elif role == "hall":
+            if m.get("count") is not None:
+                hall_headcount = (hall_headcount or 0) + int(m.get("count") or 0)
+
+    inside = max(0, starting_count + gate_in - gate_out)
+    free = max(0, capacity - inside)
+    over_by = max(0, inside - capacity)
+    pct = round((inside / max(1, capacity)) * 100.0, 1)
+    if inside >= capacity:
+        state = "FULL"
+    elif pct >= 80.0:
+        state = "WARNING"
+    else:
+        state = "NORMAL"
+
+    mismatch_flag = hall_headcount is not None and abs(inside - hall_headcount) > mismatch_tol
+    mismatch_diff = (inside - hall_headcount) if hall_headcount is not None else 0
+
+    return {
+        "company_id": company_id,
+        "company_name": comp_d.get("name", "Venue"),
+        "capacity": capacity,
+        "starting_count": starting_count,
+        "gate_in": gate_in,
+        "gate_out": gate_out,
+        "inside": inside,
+        "free": free,
+        "over_by": over_by,
+        "pct": pct,
+        "state": state,
+        "hall_headcount": hall_headcount,
+        "mismatch_tolerance": mismatch_tol,
+        "mismatch_flag": mismatch_flag,
+        "mismatch_diff": mismatch_diff,
+        "display_token": comp_d.get("display_token"),
+        "advisory_notice": "Advisory only: alerts and signage do not physically block entry.",
+        "updated_at": utc_now_iso(),
+    }
+
+
+def db_set_venue_capacity(
+    company_id: str,
+    capacity: int,
+    actor_email: str = "system",
+    reason: str = "",
+    mismatch_tolerance: Optional[int] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    cap = max(1, int(capacity))
+    with db_lock:
+        conn = get_db_connection(db_path)
+        row = conn.execute("SELECT default_capacity, mismatch_tolerance FROM companies WHERE id = ?", (company_id,)).fetchone()
+        if not row:
+            conn.close()
+            raise ValueError("Company not found")
+        old_cap = int(row["default_capacity"] or 43)
+        if mismatch_tolerance is not None:
+            conn.execute(
+                "UPDATE companies SET default_capacity = ?, mismatch_tolerance = ? WHERE id = ?",
+                (cap, max(0, int(mismatch_tolerance)), company_id),
+            )
+        else:
+            conn.execute("UPDATE companies SET default_capacity = ? WHERE id = ?", (cap, company_id))
+        conn.commit()
+        conn.close()
+    db_log_venue_audit(company_id, actor_email, "set_capacity", old_cap, cap, reason or "Capacity updated", db_path=db_path)
+    return db_get_venue_status(company_id, db_path=db_path)
+
+
+def db_adjust_venue_counts(
+    company_id: str,
+    delta: int = 0,
+    starting_count: Optional[int] = None,
+    actor_email: str = "system",
+    reason: str = "",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    before = db_get_venue_status(company_id, db_path=db_path)
+    net_gate = before["gate_in"] - before["gate_out"]
+    if starting_count is not None:
+        new_start = max(0, int(starting_count))
+        action = "set_starting_count"
+        old_v, new_v = before["starting_count"], new_start
+    else:
+        target_inside = max(0, before["inside"] + int(delta))
+        new_start = target_inside - net_gate
+        action = "manual_adjust"
+        old_v, new_v = before["inside"], target_inside
+
+    with db_lock:
+        conn = get_db_connection(db_path)
+        conn.execute("UPDATE companies SET starting_count = ? WHERE id = ?", (new_start, company_id))
+        conn.commit()
+        conn.close()
+
+    db_log_venue_audit(company_id, actor_email, action, old_v, new_v, reason or f"delta={delta}", db_path=db_path)
+    return db_get_venue_status(company_id, db_path=db_path)
+
+
+def db_reset_venue_counts(
+    company_id: str,
+    actor_email: str = "system",
+    reason: str = "Manual reset",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    before = db_get_venue_status(company_id, db_path=db_path)
+    with db_lock:
+        conn = get_db_connection(db_path)
+        conn.execute("UPDATE companies SET starting_count = 0 WHERE id = ?", (company_id,))
+        cams = conn.execute("SELECT id, latest_metrics_json FROM cameras WHERE company_id = ? AND role = 'gate'", (company_id,)).fetchall()
+        for c in cams:
+            try:
+                m = json.loads(c["latest_metrics_json"] or "{}")
+            except Exception:
+                m = {}
+            m["gate"] = {"in": 0, "out": 0, "inside": 0, "net": 0}
+            conn.execute("UPDATE cameras SET latest_metrics_json = ? WHERE id = ?", (json.dumps(m), c["id"]))
+        conn.commit()
+        conn.close()
+    db_log_venue_audit(company_id, actor_email, "reset_counts", before["inside"], 0, reason, db_path=db_path)
+    return db_get_venue_status(company_id, db_path=db_path)
+
+
+def db_resolve_alerts_by_type(
+    company_id: str,
+    alert_type: str,
+    db_path: Optional[Path] = None,
+) -> int:
+    now = utc_now_iso()
+    with db_lock:
+        conn = get_db_connection(db_path)
+        cur = conn.execute(
+            """
+            UPDATE alerts
+            SET status = 'resolved', updated_at = ?
+            WHERE company_id = ? AND alert_type = ? AND status != 'resolved'
+            """,
+            (now, company_id, alert_type),
+        )
+        conn.commit()
+        n = cur.rowcount
+        conn.close()
+        return int(n)

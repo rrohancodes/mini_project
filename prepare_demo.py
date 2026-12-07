@@ -34,6 +34,7 @@ from core.config import (
     resolve_demo_video_path,
 )
 from core.db import (
+    db_clear_people_for_source,
     db_create_alert,
     db_create_camera,
     db_insert_occupancy_sample,
@@ -187,15 +188,17 @@ def prepare_role_cache(
     target_w = min(w_orig, 640)
     target_h = max(2, int(h_orig * (target_w / max(w_orig, 1))) // 2 * 2)
 
-    gate_counter = GateCounter.from_config(cam.get("counting_line")) if role == "gate" else None
+    gate_counter = GateCounter.from_config(cam.get("counting_line"), fps=src_fps) if role == "gate" else None
     fall_detector = FallDetector(
         sensitivity=float(cam.get("fall_sensitivity", 0.65)),
         frame_interval=4,
         max_crops_per_frame=4,
     ) if role == "hall" else None
+    db_clear_people_for_source(company_id, camera_id=cam["id"])
     indexer = PersonIndexer(
         source_type="camera",
         source_name=cam["name"],
+        source_role=role,
         camera_id=cam["id"],
         interval_secs=1.0,
         mock_mode=mock_mode,
@@ -217,7 +220,8 @@ def prepare_role_cache(
         person_indexer=indexer,
     )
 
-    stride_overlay = max(1, int(round(src_fps / 10.0)))
+    # Store overlays every frame (or every 2nd frame on long >20s clips) for smooth interpolation
+    stride_overlay = 1 if total_frames <= 600 else 2
     sample_stride = max(1, int(round(src_fps * 2.0)))
     overlay_frames: List[Dict[str, Any]] = []
     cached_events: List[Dict[str, Any]] = []

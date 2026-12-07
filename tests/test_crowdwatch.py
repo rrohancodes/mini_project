@@ -52,9 +52,9 @@ from core.search import EMBED_DIM, PersonIndexer, search_people_by_description
 
 class TestGateCounter(unittest.TestCase):
     def test_both_directions_and_hysteresis_jitter(self):
-        gc = GateCounter(p1=(0.1, 0.5), p2=(0.9, 0.5), in_dir=(0.0, 1.0), hysteresis=0.03, min_cooldown_frames=6)
-        # Track 1 walks IN (0.30 -> 0.70)
-        for f, y in enumerate([0.30, 0.42, 0.485, 0.515, 0.68], start=1):
+        gc = GateCounter(p1=(0.1, 0.5), p2=(0.9, 0.5), in_dir=(0.0, 1.0), hysteresis=0.03, confirm_frames=2, min_cooldown_frames=6)
+        # Track 1 walks IN (0.30 -> 0.72) with >=2 frames confirmed past hysteresis
+        for f, y in enumerate([0.30, 0.42, 0.485, 0.515, 0.68, 0.72], start=1):
             gc.update([(1, 0.5, y)], f)
         self.assertEqual(gc.get_counts()["in"], 1)
         self.assertEqual(gc.get_counts()["out"], 0)
@@ -66,23 +66,30 @@ class TestGateCounter(unittest.TestCase):
         self.assertEqual(gc.get_counts()["in"], 1)
         self.assertEqual(gc.get_counts()["out"], 0)
 
-        # Track 1 walks back OUT (0.68 -> 0.30) after cooldown
-        for f, y in enumerate([0.68, 0.52, 0.48, 0.30], start=20):
+        # Track 1 walks back OUT (0.68 -> 0.25) after cooldown with >=2 frames confirmed
+        for f, y in enumerate([0.68, 0.52, 0.48, 0.30, 0.25], start=20):
             gc.update([(1, 0.5, y)], f)
         self.assertEqual(gc.get_counts(), {"in": 1, "out": 1, "inside": 0, "net": 0})
 
     def test_off_segment_and_id_switch_bridge(self):
-        gc = GateCounter(p1=(0.3, 0.5), p2=(0.7, 0.5), in_dir=(0.0, 1.0), hysteresis=0.03, line_margin=0.02)
+        gc = GateCounter(p1=(0.3, 0.5), p2=(0.7, 0.5), in_dir=(0.0, 1.0), hysteresis=0.03, confirm_frames=2, line_margin=0.02)
         # Crossing completely off the left edge (x=0.05) should NOT count
-        for f, y in enumerate([0.30, 0.70], start=1):
+        for f, y in enumerate([0.30, 0.65, 0.72], start=1):
             gc.update([(10, 0.05, y)], f)
         self.assertEqual(gc.get_counts()["in"], 0)
 
-        # ID switch right across the line: track 11 drops on OUT side, track 12 appears on IN side within 3 frames
+        # Single-frame transient spike past line must NOT count until confirmed for N=2 frames
+        gc.update([(13, 0.5, 0.35)], 6)
+        gc.update([(13, 0.5, 0.55)], 7)
+        gc.update([(13, 0.5, 0.42)], 8)
+        self.assertEqual(gc.get_counts()["in"], 0)
+
+        # ID switch right across the line: track 11 drops on OUT side, track 12 appears & stays on IN side
         gc.update([(11, 0.5, 0.35)], 10)
         gc.update([(11, 0.5, 0.43)], 11)
         gc.update([], 12)
         gc.update([(12, 0.5, 0.58)], 14)
+        gc.update([(12, 0.5, 0.62)], 15)
         self.assertEqual(gc.get_counts()["in"], 1)
 
 
@@ -263,6 +270,54 @@ class TestLiveWebSocketAndTenancyE2E(unittest.TestCase):
                 self.assertEqual(dl.status_code, 200)
                 vr = await client.get("/api/demo/video/gate", headers={"Authorization": f"Bearer {ta}", "Range": "bytes=0-511"})
                 self.assertEqual(vr.status_code, 206)
+
+                # Part 4: Live Venue Capacity Control E2E
+                vs = (await client.get("/api/venue/status", headers={"Authorization": f"Bearer {ta}"})).json()
+                self.assertEqual(vs["capacity"], 43)
+                self.assertEqual(vs["inside"], 0)
+                self.assertEqual(vs["state"], "NORMAL")
+                disp_tok = vs["display_token"]
+                self.assertTrue(len(disp_tok) >= 8)
+
+                # Clamp at 0 when decrementing at 0
+                adj_neg = (await client.post("/api/venue/adjust", headers={"Authorization": f"Bearer {ta}"}, json={"delta": -1})).json()["venue"]
+                self.assertEqual(adj_neg["inside"], 0)
+
+                # Set capacity=10 -> WARNING at 8 (80%), FULL at 10, over at 12
+                await client.put("/api/venue/capacity", headers={"Authorization": f"Bearer {ta}"}, json={"capacity": 10})
+                w_st = (await client.post("/api/venue/adjust", headers={"Authorization": f"Bearer {ta}"}, json={"delta": 8})).json()["venue"]
+                self.assertEqual(w_st["state"], "WARNING")
+                sim_st = (await client.post("/api/venue/simulate-gate-in", headers={"Authorization": f"Bearer {ta}"}, json={"count": 5})).json()["venue"]
+                self.assertEqual(sim_st["state"], "FULL")
+                self.assertEqual(sim_st["inside"], 13)
+                self.assertEqual(sim_st["over_by"], 3)
+
+                # Alerts contain active over_capacity; dropping below 10 auto-resolves it
+                al_full = (await client.get("/api/alerts?alert_type=over_capacity", headers={"Authorization": f"Bearer {ta}"})).json()["alerts"]
+                self.assertTrue(any(a["status"] != "resolved" for a in al_full))
+
+                # Read-only /gate-display & /api/venue/display
+                gd_html = await client.get(f"/gate-display?token={disp_tok}")
+                self.assertEqual(gd_html.status_code, 200)
+                gd_api = await client.get(f"/api/venue/display?token={disp_tok}")
+                self.assertEqual(gd_api.status_code, 200)
+                self.assertEqual(gd_api.json()["state"], "FULL")
+                self.assertEqual((await client.get("/api/venue/display?token=badtoken123")).status_code, 404)
+
+                # Tenant B cannot read Company A's venue audit log
+                b_audit = (await client.get("/api/venue/audit", headers={"Authorization": f"Bearer {tb}"})).json()["audit"]
+                self.assertEqual(len(b_audit), 0)
+
+                # Reset -> inside 0, NORMAL, over_capacity auto-resolved
+                rst = (await client.post("/api/venue/reset", headers={"Authorization": f"Bearer {ta}"}, json={"reason": "E2E test"})).json()["venue"]
+                self.assertEqual(rst["inside"], 0)
+                self.assertEqual(rst["state"], "NORMAL")
+                al_after = (await client.get("/api/alerts?alert_type=over_capacity", headers={"Authorization": f"Bearer {ta}"})).json()["alerts"]
+                self.assertTrue(all(a["status"] == "resolved" for a in al_after))
+
+                # Audit log recorded actions
+                a_audit = (await client.get("/api/venue/audit", headers={"Authorization": f"Bearer {ta}"})).json()["audit"]
+                self.assertGreaterEqual(len(a_audit), 4)
 
         try:
             asyncio.run(_verify())

@@ -10,16 +10,19 @@ export async function mountAnalytics(container) {
   let occ = [];
   let traffic = [];
   let summary = {};
+  let venueCap = 43;
 
   try {
-    const [oRes, tRes, sRes] = await Promise.all([
+    const [oRes, tRes, sRes, vRes] = await Promise.all([
       apiFetch('/api/analytics/occupancy'),
       apiFetch('/api/analytics/traffic'),
       apiFetch('/api/analytics/summary'),
+      apiFetch('/api/venue/status'),
     ]);
     occ = oRes.series || [];
     traffic = tRes.hourly || [];
     summary = sRes || {};
+    venueCap = Number(vRes?.capacity || 43);
   } catch (err) {
     container.innerHTML = `<div class="cw-card" style="padding:24px;color:#FCA5A5;">${escapeHtml(err.message)}</div>`;
     return;
@@ -76,20 +79,31 @@ export async function mountAnalytics(container) {
       type: 'line',
       data: {
         labels: occ.length ? occ.map((x) => formatUtcTime(x.timestamp)) : ['Now'],
-        datasets: [{
-          label: 'Occupancy',
-          data: occ.length ? occ.map((x) => x.headcount) : [0],
-          borderColor: '#F26B1D',
-          backgroundColor: g1,
-          fill: true,
-          tension: 0.4,
-          pointRadius: 0,
-        }],
+        datasets: [
+          {
+            label: 'Occupancy',
+            data: occ.length ? occ.map((x) => x.headcount) : [0],
+            borderColor: '#F26B1D',
+            backgroundColor: g1,
+            fill: true,
+            tension: 0.4,
+            pointRadius: 0,
+          },
+          {
+            label: `Capacity (${venueCap})`,
+            data: (occ.length ? occ : [0]).map(() => venueCap),
+            borderColor: '#EF4444',
+            borderDash: [6, 4],
+            borderWidth: 1.5,
+            pointRadius: 0,
+            fill: false,
+          },
+        ],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        plugins: { legend: { display: false } },
+        plugins: { legend: { display: true, labels: { color: '#A1A1AA' } } },
         scales: {
           x: { ticks: { color: '#71717A', maxTicksLimit: 6 }, grid: { color: 'rgba(255,255,255,0.04)' } },
           y: { beginAtZero: true, ticks: { color: '#71717A' }, grid: { color: 'rgba(255,255,255,0.06)' } },
