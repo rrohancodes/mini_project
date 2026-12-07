@@ -98,10 +98,11 @@ export async function mountDashboard(container, sharedState) {
                 <input id="vcCapInput" type="number" min="1" max="50000" value="${venueStatus?.capacity ?? 43}" class="cw-input" style="width:76px;padding:5px 8px;font-size:0.82rem;margin-left:4px;"/>
               </label>
               <button id="vcSaveCapBtn" class="cw-btn cw-btn-primary" style="padding:6px 12px;font-size:0.78rem;">Save</button>
-              <label style="font-size:0.78rem;color:var(--text-secondary);margin-left:6px;">Start:
+              <label style="font-size:0.78rem;color:var(--text-secondary);margin-left:6px;">Hall Baseline:
                 <input id="vcStartInput" type="number" min="0" max="50000" value="${venueStatus?.starting_count ?? 0}" class="cw-input" style="width:68px;padding:5px 8px;font-size:0.82rem;margin-left:4px;"/>
               </label>
               <button id="vcSetStartBtn" class="cw-btn cw-btn-ghost" style="padding:6px 10px;font-size:0.78rem;">Set</button>
+              <button id="vcSyncHallBtn" class="cw-btn cw-btn-ghost" style="padding:6px 10px;font-size:0.78rem;" title="Seed baseline from current Hall camera count">Sync Hall</button>
             </div>
             <div style="display:flex;align-items:center;gap:6px;">
               <button id="vcPlusOneBtn" class="cw-btn cw-btn-ghost" style="padding:6px 12px;font-size:0.82rem;font-weight:700;">+1</button>
@@ -119,7 +120,7 @@ export async function mountDashboard(container, sharedState) {
           </div>
 
           <div style="font-size:0.74rem;color:var(--text-muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
-            <span>Gate IN: <strong id="vcGateIn">${venueStatus?.gate_in ?? 0}</strong> &middot; Gate OUT: <strong id="vcGateOut">${venueStatus?.gate_out ?? 0}</strong></span>
+            <span>Hall Base: <strong id="vcStartBase">${venueStatus?.starting_count ?? 0}</strong> + Gate IN: <strong id="vcGateIn">${venueStatus?.gate_in ?? 0}</strong> &minus; Gate OUT: <strong id="vcGateOut">${venueStatus?.gate_out ?? 0}</strong> = Total: <strong id="vcInsideFormula" style="color:#fff;">${venueStatus?.inside ?? 0}</strong></span>
             <span>Advisory only: alerts and signage do not physically block entry.</span>
           </div>
         </div>
@@ -210,8 +211,10 @@ export async function mountDashboard(container, sharedState) {
     const frac = document.getElementById('vcFraction');
     const freeEl = document.getElementById('vcFreeText');
     const bar = document.getElementById('vcProgressBar');
+    const stBase = document.getElementById('vcStartBase');
     const gIn = document.getElementById('vcGateIn');
     const gOut = document.getElementById('vcGateOut');
+    const insideForm = document.getElementById('vcInsideFormula');
     const capIn = document.getElementById('vcCapInput');
     const stIn = document.getElementById('vcStartInput');
     if (frac) frac.textContent = `${v.inside} / ${v.capacity}`;
@@ -220,8 +223,10 @@ export async function mountDashboard(container, sharedState) {
         ? (v.over_by > 0 ? `(Over capacity by ${v.over_by})` : '(VENUE FULL)')
         : `(${v.free} spots left · ${v.pct}%)`;
     }
+    if (stBase) stBase.textContent = v.starting_count ?? 0;
     if (gIn) gIn.textContent = v.gate_in ?? 0;
     if (gOut) gOut.textContent = v.gate_out ?? 0;
+    if (insideForm) insideForm.textContent = v.inside ?? 0;
     if (capIn && document.activeElement !== capIn) capIn.value = v.capacity;
     if (stIn && document.activeElement !== stIn) stIn.value = v.starting_count ?? 0;
     if (badge) {
@@ -257,9 +262,19 @@ export async function mountDashboard(container, sharedState) {
     try {
       const res = await apiFetch('/api/venue/adjust', { method: 'POST', body: JSON.stringify({ starting_count: Math.max(0, val), reason: 'Dashboard starting count' }) });
       applyVenueStatus(res.venue);
-      showToast('Starting count updated', `Inside now: ${res.venue.inside}`, 'info', { bypassMute: true });
+      showToast('Hall baseline updated', `Inside now: ${res.venue.inside}`, 'info', { bypassMute: true });
     } catch (err) {
       showToast('Update failed', err.message, 'error');
+    }
+  });
+
+  document.getElementById('vcSyncHallBtn')?.addEventListener('click', async () => {
+    try {
+      const res = await apiFetch('/api/venue/sync-hall-baseline', { method: 'POST' });
+      applyVenueStatus(res.venue);
+      showToast('Hall baseline synced', `Baseline: ${res.venue.starting_count} • Total inside: ${res.venue.inside}`, 'info', { bypassMute: true });
+    } catch (err) {
+      showToast('Sync failed', err.message, 'error');
     }
   });
 
@@ -501,10 +516,13 @@ function updateSlotBadges(slotKey, tel, latencyMs = null) {
   const latTxt = latencyMs !== null && latencyMs !== undefined ? ` · ${latencyMs}ms` : '';
   const perfBadge = `<span class="cw-badge badge-neutral">${tel.fps ?? '--'} fps${latTxt}</span>`;
   if (tel.role === 'gate' && tel.gate) {
+    const netVal = tel.gate.net ?? (Number(tel.gate.in || 0) - Number(tel.gate.out || 0));
+    const totalIn = tel.venue_inside !== undefined && tel.venue_inside !== null ? tel.venue_inside : tel.gate.inside;
     row.innerHTML = `
       <span class="cw-badge badge-neutral">IN ${tel.gate.in}</span>
       <span class="cw-badge badge-neutral">OUT ${tel.gate.out}</span>
-      <span class="cw-badge badge-warn">INSIDE ${tel.gate.inside}</span>
+      <span class="cw-badge badge-neutral">NET ${netVal >= 0 ? '+' + netVal : netVal}</span>
+      <span class="cw-badge badge-warn">TOTAL ${totalIn}</span>
       ${perfBadge}
     `;
   } else {
@@ -534,7 +552,7 @@ function updateKpiDom(summary) {
   const mt = document.getElementById('mismatchText');
   if (mb && mt) {
     mb.style.display = summary.mismatch_flag ? 'flex' : 'none';
-    mt.textContent = `Gate net inside (${summary.gate_inside ?? 0}) differs from Hall headcount (${summary.hall_headcount ?? 0}) by ${summary.mismatch_diff ?? 0}.`;
+    mt.textContent = `Venue total (${summary.inside_now ?? 0}) differs from Hall count (${summary.hall_headcount ?? 0}) by ${summary.mismatch_diff ?? 0}.`;
   }
 }
 

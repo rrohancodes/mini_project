@@ -133,6 +133,7 @@
       <div>Capacity: <strong id="gdCap">43</strong></div>
       <div>Occupancy: <strong id="gdPct">0%</strong></div>
     </div>
+    <div id="gdFormula" style="margin-top:14px;font-size:0.95rem;color:var(--muted);">Initial Hall: 0 &middot; Gate IN: +0 &middot; Gate OUT: -0</div>
   </main>
 
   <footer id="gdFooter">Advisory only: alerts and signage do not physically block entry.</footer>
@@ -148,6 +149,7 @@
     const inEl = document.getElementById('gdInside');
     const capEl = document.getElementById('gdCap');
     const pctEl = document.getElementById('gdPct');
+    const formEl = document.getElementById('gdFormula');
     const footEl = document.getElementById('gdFooter');
 
     function applyState(d) {
@@ -155,6 +157,9 @@
       inEl.textContent = d.inside;
       capEl.textContent = d.capacity;
       pctEl.textContent = `${d.pct}%`;
+      if (formEl) {
+        formEl.textContent = `Initial Hall: ${d.starting_count ?? 0} · Gate IN: +${d.gate_in ?? 0} · Gate OUT: -${d.gate_out ?? 0}`;
+      }
       barEl.style.width = `${Math.min(100, Math.max(0, d.pct))}%`;
       footEl.textContent = `${d.advisory_notice || 'Advisory only: alerts and signage do not physically block entry.'} · Updated ${new Date().toLocaleTimeString()}`;
 

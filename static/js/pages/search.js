@@ -146,7 +146,7 @@ export async function mountSearch(container) {
         const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : rawSeek + 1;
         const clamped = Math.min(Math.max(0, rawSeek), Math.max(0, dur - 0.1));
         videoEl.currentTime = clamped;
-        videoEl.play().catch(() => {});
+        videoEl.play().catch(() => { });
         drawHighlightBox();
       };
 
@@ -210,7 +210,7 @@ export async function mountSearch(container) {
             </div>
             <div style="display:flex;justify-content:space-between;font-size:0.76rem;">
               <strong style="color:#fff;">${h.match_score}% match score</strong>
-              <span style="color:var(--text-muted);">${h.source_type === 'job' ? formatUtcTime(h.timestamp_s) : formatUtcTime(h.wall_time)}</span>
+              <span style="color:var(--text-muted);">${h.video_url ? `${Number(h.timestamp_s || 0).toFixed(1)}s video time` : formatUtcTime(h.wall_time)}</span>
             </div>
             <div style="font-size:0.78rem;color:var(--text-secondary);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(h.source_name)}</div>
           </div>

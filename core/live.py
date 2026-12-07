@@ -49,6 +49,7 @@ from core.db import (
     db_get_camera,
     db_get_venue_status,
     db_insert_occupancy_sample,
+    db_latch_hall_baseline,
     db_list_cameras,
     db_resolve_alerts_by_type,
     db_set_camera_runtime,
@@ -293,6 +294,8 @@ class CameraSession:
         self.last_sample_mono: float = 0.0
         self.last_db_sync_mono: float = 0.0
         self._last_alert_mono: Dict[str, float] = {}
+        self._hall_baseline_seeded: bool = False
+        self._last_venue: Optional[Dict[str, Any]] = None
         self.is_online: bool = False
 
     def refresh_config(self, cam_cfg: Dict[str, Any]) -> None:
@@ -389,6 +392,24 @@ class CameraSession:
                 gate_inside=int(g.get("inside", 0)),
             )
 
+        if self._last_venue is None:
+            try:
+                self._last_venue = db_get_venue_status(self.company_id)
+            except Exception:
+                self._last_venue = None
+
+        # Auto-seed initial venue starting_count from first Hall frame count (only if not latched yet)
+        if self.role == "hall" and not self._hall_baseline_seeded and res["frame_no"] >= 3 and res["count"] > 0:
+            self._hall_baseline_seeded = True
+            self._last_venue = db_latch_hall_baseline(
+                self.company_id,
+                res["count"],
+                actor_email=f"camera:{self.name}",
+                reason=f"Initial Hall count detected ({res['count']})",
+                force=False,
+            )
+            self._last_venue = evaluate_venue_capacity_alerts(self.company_id, camera_id=self.camera_id, broadcast=True)
+
         # Update camera runtime row every ~1 second
         if not self.is_online or (now_mono - self.last_db_sync_mono >= 1.0):
             self.is_online = True
@@ -407,12 +428,20 @@ class CameraSession:
                     "fps": res["fps"],
                 },
             )
+            self._last_venue = evaluate_venue_capacity_alerts(self.company_id, camera_id=self.camera_id, broadcast=True)
             alert_hub.broadcast_threadsafe(
                 self.company_id,
                 {"type": "kpi", "summary": get_analytics_summary(self.company_id)},
             )
-            if self.role == "gate":
-                evaluate_venue_capacity_alerts(self.company_id, camera_id=self.camera_id, broadcast=True)
+
+        base_start = int((self._last_venue or {}).get("starting_count") or 0)
+        g_info = res.get("gate")
+        if g_info is not None:
+            venue_inside_now = max(0, base_start + int(g_info.get("in") or 0) - int(g_info.get("out") or 0))
+            venue_cap_now = int((self._last_venue or {}).get("capacity") or res["capacity"])
+        else:
+            venue_inside_now = int((self._last_venue or {}).get("inside") if self._last_venue else res["count"])
+            venue_cap_now = int((self._last_venue or {}).get("capacity") or res["capacity"])
 
         return {
             "type": "telemetry",
@@ -433,6 +462,9 @@ class CameraSession:
             "density_grid": res["density_grid"],
             "gate": res["gate"],
             "gate_trails": res.get("gate_trails", {}),
+            "starting_count": base_start,
+            "venue_inside": venue_inside_now,
+            "venue_capacity": venue_cap_now,
             "active_alerts": res["active_alerts"],
             "dropped_frames": dropped_frames,
             "oom_recovered": res["oom_recovered"],

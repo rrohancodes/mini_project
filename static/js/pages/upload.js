@@ -27,7 +27,7 @@ export async function mountUpload(container) {
             <option value="hall">Role: Hall Density</option>
             <option value="gate">Role: Gate Line</option>
           </select>
-          <input id="upCapInput" type="number" class="cw-input" style="width:110px;padding:8px 12px;" value="50" title="Capacity threshold"/>
+          <input id="upCapInput" type="number" class="cw-input" style="width:110px;padding:8px 12px;" value="43" title="Capacity threshold"/>
           <label class="cw-btn cw-btn-primary" style="cursor:pointer;">
             Upload Video
             <input id="upFileInput" type="file" accept=".mp4,.mov,.avi,.webm" style="display:none;"/>
@@ -131,7 +131,7 @@ export async function mountUpload(container) {
     }
     const cnt = pt.c ?? 0;
     const pk = Number(pt.peak || 0);
-    const cap = parseInt(document.getElementById('upCapInput')?.value || '50', 10) || 50;
+    const cap = parseInt(document.getElementById('upCapInput')?.value || '43', 10) || 43;
     document.getElementById('upLiveCount').textContent = cnt;
     document.getElementById('upLiveDensity').textContent = pk.toFixed(2);
     document.getElementById('upSpeedVal').textContent = pt.spd !== null && pt.spd !== undefined ? `${pt.spd} bh/s` : '-- bh/s';
@@ -240,7 +240,7 @@ export async function mountUpload(container) {
 
   document.getElementById('upSampleBtn')?.addEventListener('click', async () => {
     try {
-      const cap = parseInt(document.getElementById('upCapInput').value || '50', 10);
+      const cap = parseInt(document.getElementById('upCapInput').value || '43', 10);
       const role = document.getElementById('upRoleSel').value;
       const resp = await apiFetch('/api/sample', { method: 'POST', body: JSON.stringify({ capacity: cap, role }) });
       if (resp.cached) loadJobCompleted(resp.job_id, true);
@@ -255,7 +255,7 @@ export async function mountUpload(container) {
     if (!file) return;
     const fd = new FormData();
     fd.append('video', file);
-    fd.append('capacity', document.getElementById('upCapInput').value || '50');
+    fd.append('capacity', document.getElementById('upCapInput').value || '43');
     fd.append('role', document.getElementById('upRoleSel').value || 'hall');
 
     const xhr = new XMLHttpRequest();

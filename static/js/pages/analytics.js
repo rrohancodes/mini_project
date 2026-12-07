@@ -56,9 +56,10 @@ export async function mountAnalytics(container) {
 
       <div style="display:grid;grid-template-columns:1fr 2fr;gap:18px;">
         <div class="cw-card" style="padding:22px;">
-          <div style="font-size:0.82rem;color:var(--text-secondary);">Peak time</div>
-          <div style="font-size:1.45rem;font-weight:800;margin:6px 0;">${summary.peak_time ? escapeHtml(formatUtcTime(summary.peak_time)) : '--:--'}</div>
-          <div style="font-size:1.15rem;color:var(--orange-primary);font-weight:700;">${summary.peak_today ?? 0} people peak</div>
+          <div style="font-size:0.82rem;color:var(--text-secondary);">Inside Now &amp; Peak</div>
+          <div style="font-size:1.45rem;font-weight:800;margin:6px 0;">${summary.inside_now ?? 0} / ${venueCap} inside</div>
+          <div style="font-size:0.78rem;color:var(--text-secondary);margin-bottom:4px;">Hall base ${summary.starting_count ?? 0} + IN ${summary.gate_in ?? 0} &minus; OUT ${summary.gate_out ?? 0}</div>
+          <div style="font-size:1.05rem;color:var(--orange-primary);font-weight:700;">${summary.peak_today ?? 0} peak ${summary.peak_time ? `(${escapeHtml(formatUtcTime(summary.peak_time))})` : ''}</div>
         </div>
         <div class="cw-card" style="padding:22px;">
           <div style="font-size:0.82rem;color:var(--text-secondary);margin-bottom:12px;">Alerts by type (Total: ${summary.total_alerts ?? 0})</div>

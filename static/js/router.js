@@ -173,6 +173,10 @@ const alertsClient = new AlertsWSClient({
         sharedState.latestAlerts = [al, ...sharedState.latestAlerts].slice(0, 50);
       }
       if (msg.summary) sharedState.latestSummary = msg.summary;
+    } else if (msg.type === 'alerts_resolved' && msg.alert_type) {
+      sharedState.latestAlerts = sharedState.latestAlerts.map((a) =>
+        a.alert_type === msg.alert_type ? { ...a, status: 'resolved' } : a
+      );
     } else if (msg.type === 'kpi' && msg.summary) {
       sharedState.latestSummary = msg.summary;
     }

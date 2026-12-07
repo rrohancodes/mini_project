@@ -8,7 +8,7 @@ import io
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from core.db import db_list_alerts, db_list_cameras, db_lock, get_db_connection
+from core.db import db_get_venue_status, db_list_alerts, db_list_cameras, db_lock, get_db_connection
 
 
 def get_occupancy_series(company_id: str, limit: int = 120, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
@@ -108,6 +108,13 @@ def get_analytics_summary(company_id: str, db_path: Optional[Path] = None) -> Di
         ).fetchone()
         conn.close()
 
+    venue = db_get_venue_status(company_id, db_path=db_path)
+    starting_count = int(venue.get("starting_count", 0))
+    gate_in_total = int(venue.get("gate_in", 0))
+    gate_out_total = int(venue.get("gate_out", 0))
+    gate_inside_total = int(venue.get("inside", 0))
+    hall_headcount_total = int(venue.get("hall_headcount") or 0)
+
     peak_sample = int(peak_row["headcount"]) if peak_row else 0
     peak_time = str(peak_row["timestamp"]) if peak_row else ""
     peak_today = max(peak_sample, int(max_job_row["mp"] or 0), hall_headcount_total, gate_inside_total)
@@ -120,19 +127,20 @@ def get_analytics_summary(company_id: str, db_path: Optional[Path] = None) -> Di
         if a["status"] == "new":
             active_alerts += 1
 
-    # Gate vs Hall discrepancy detection (flags drift > max(5, 25% of larger count))
-    mismatch_diff = abs(gate_inside_total - hall_headcount_total) if (has_gate and has_hall) else 0
-    mismatch_flag = bool(has_gate and has_hall and mismatch_diff >= max(5, int(0.25 * max(gate_inside_total, hall_headcount_total, 1))))
-
-    inside_now = hall_headcount_total if has_hall else gate_inside_total
+    inside_now = gate_inside_total
     return {
         "inside_now": inside_now,
+        "starting_count": starting_count,
+        "hall_baseline": starting_count,
         "hall_headcount": hall_headcount_total,
         "gate_in": gate_in_total,
         "gate_out": gate_out_total,
+        "gate_net": gate_in_total - gate_out_total,
         "gate_inside": gate_inside_total,
-        "mismatch_flag": mismatch_flag,
-        "mismatch_diff": mismatch_diff,
+        "capacity": venue.get("capacity", 43),
+        "venue_state": venue.get("state", "NORMAL"),
+        "mismatch_flag": bool(venue.get("mismatch_flag")),
+        "mismatch_diff": int(venue.get("mismatch_diff") or 0),
         "peak_today": peak_today,
         "peak_time": peak_time,
         "total_entries": gate_in_total,

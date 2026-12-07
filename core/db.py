@@ -50,6 +50,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 default_conf REAL DEFAULT 0.15,
                 default_fall_sensitivity REAL DEFAULT 0.60,
                 starting_count INTEGER DEFAULT 0,
+                hall_baseline_latched INTEGER DEFAULT 0,
                 mismatch_tolerance INTEGER DEFAULT 3,
                 display_token TEXT,
                 created_at TEXT NOT NULL
@@ -207,6 +208,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
         comp_cols = _table_columns(cur, "companies")
         for col, ddl in [
             ("starting_count", "INTEGER DEFAULT 0"),
+            ("hall_baseline_latched", "INTEGER DEFAULT 0"),
             ("mismatch_tolerance", "INTEGER DEFAULT 3"),
             ("display_token", "TEXT"),
         ]:
@@ -960,8 +962,11 @@ def db_get_venue_status(company_id: str, db_path: Optional[Path] = None) -> Dict
         "company_name": comp_d.get("name", "Venue"),
         "capacity": capacity,
         "starting_count": starting_count,
+        "hall_baseline": starting_count,
+        "hall_baseline_latched": bool(comp_d.get("hall_baseline_latched", 0)),
         "gate_in": gate_in,
         "gate_out": gate_out,
+        "gate_net": gate_in - gate_out,
         "inside": inside,
         "free": free,
         "over_by": over_by,
@@ -1028,11 +1033,43 @@ def db_adjust_venue_counts(
 
     with db_lock:
         conn = get_db_connection(db_path)
-        conn.execute("UPDATE companies SET starting_count = ? WHERE id = ?", (new_start, company_id))
+        conn.execute(
+            "UPDATE companies SET starting_count = ?, hall_baseline_latched = 1 WHERE id = ?",
+            (new_start, company_id),
+        )
         conn.commit()
         conn.close()
 
     db_log_venue_audit(company_id, actor_email, action, old_v, new_v, reason or f"delta={delta}", db_path=db_path)
+    return db_get_venue_status(company_id, db_path=db_path)
+
+
+def db_latch_hall_baseline(
+    company_id: str,
+    hall_count: int,
+    actor_email: str = "hall-auto",
+    reason: str = "Initial hall occupancy baseline",
+    force: bool = False,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Seed starting_count from initial Hall headcount if not yet latched (or when forced)."""
+    val = max(0, int(hall_count))
+    updated = False
+    old_val = 0
+    with db_lock:
+        conn = get_db_connection(db_path)
+        row = conn.execute("SELECT starting_count, hall_baseline_latched FROM companies WHERE id = ?", (company_id,)).fetchone()
+        if row and (force or int(row["hall_baseline_latched"] or 0) == 0):
+            old_val = int(row["starting_count"] or 0)
+            conn.execute(
+                "UPDATE companies SET starting_count = ?, hall_baseline_latched = 1 WHERE id = ?",
+                (val, company_id),
+            )
+            conn.commit()
+            updated = True
+        conn.close()
+    if updated and old_val != val:
+        db_log_venue_audit(company_id, actor_email, "hall_baseline_detected", old_val, val, reason, db_path=db_path)
     return db_get_venue_status(company_id, db_path=db_path)
 
 
@@ -1045,7 +1082,7 @@ def db_reset_venue_counts(
     before = db_get_venue_status(company_id, db_path=db_path)
     with db_lock:
         conn = get_db_connection(db_path)
-        conn.execute("UPDATE companies SET starting_count = 0 WHERE id = ?", (company_id,))
+        conn.execute("UPDATE companies SET starting_count = 0, hall_baseline_latched = 1 WHERE id = ?", (company_id,))
         cams = conn.execute("SELECT id, latest_metrics_json FROM cameras WHERE company_id = ? AND role = 'gate'", (company_id,)).fetchall()
         for c in cams:
             try:
@@ -1398,8 +1435,11 @@ def db_get_venue_status(company_id: str, db_path: Optional[Path] = None) -> Dict
         "company_name": comp_d.get("name", "Venue"),
         "capacity": capacity,
         "starting_count": starting_count,
+        "hall_baseline": starting_count,
+        "hall_baseline_latched": bool(comp_d.get("hall_baseline_latched", 0)),
         "gate_in": gate_in,
         "gate_out": gate_out,
+        "gate_net": gate_in - gate_out,
         "inside": inside,
         "free": free,
         "over_by": over_by,
@@ -1466,11 +1506,43 @@ def db_adjust_venue_counts(
 
     with db_lock:
         conn = get_db_connection(db_path)
-        conn.execute("UPDATE companies SET starting_count = ? WHERE id = ?", (new_start, company_id))
+        conn.execute(
+            "UPDATE companies SET starting_count = ?, hall_baseline_latched = 1 WHERE id = ?",
+            (new_start, company_id),
+        )
         conn.commit()
         conn.close()
 
     db_log_venue_audit(company_id, actor_email, action, old_v, new_v, reason or f"delta={delta}", db_path=db_path)
+    return db_get_venue_status(company_id, db_path=db_path)
+
+
+def db_latch_hall_baseline(
+    company_id: str,
+    hall_count: int,
+    actor_email: str = "hall-auto",
+    reason: str = "Initial hall occupancy baseline",
+    force: bool = False,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Seed starting_count from initial Hall headcount if not yet latched (or when forced)."""
+    val = max(0, int(hall_count))
+    updated = False
+    old_val = 0
+    with db_lock:
+        conn = get_db_connection(db_path)
+        row = conn.execute("SELECT starting_count, hall_baseline_latched FROM companies WHERE id = ?", (company_id,)).fetchone()
+        if row and (force or int(row["hall_baseline_latched"] or 0) == 0):
+            old_val = int(row["starting_count"] or 0)
+            conn.execute(
+                "UPDATE companies SET starting_count = ?, hall_baseline_latched = 1 WHERE id = ?",
+                (val, company_id),
+            )
+            conn.commit()
+            updated = True
+        conn.close()
+    if updated and old_val != val:
+        db_log_venue_audit(company_id, actor_email, "hall_baseline_detected", old_val, val, reason, db_path=db_path)
     return db_get_venue_status(company_id, db_path=db_path)
 
 
@@ -1483,7 +1555,7 @@ def db_reset_venue_counts(
     before = db_get_venue_status(company_id, db_path=db_path)
     with db_lock:
         conn = get_db_connection(db_path)
-        conn.execute("UPDATE companies SET starting_count = 0 WHERE id = ?", (company_id,))
+        conn.execute("UPDATE companies SET starting_count = 0, hall_baseline_latched = 1 WHERE id = ?", (company_id,))
         cams = conn.execute("SELECT id, latest_metrics_json FROM cameras WHERE company_id = ? AND role = 'gate'", (company_id,)).fetchall()
         for c in cams:
             try:

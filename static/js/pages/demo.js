@@ -417,19 +417,24 @@ export async function mountDemo(container, sharedState) {
     const metricsCard = document.getElementById('s2MetricsCard');
     const eventsBox = document.getElementById('s2EventsBox');
     const venueBanner = document.getElementById('s2VenueBanner');
+    let liveHallBase = Number(cachedReplay?.venue_status?.starting_count ?? cachedReplay?.hall_baseline ?? 0);
+    let liveVenueCap = Number(cachedReplay?.venue_status?.capacity ?? 43);
 
     function renderVenueLine(v) {
-      if (!venueBanner || !v) return;
+      if (!v) return;
+      if (v.starting_count !== undefined && v.starting_count !== null) liveHallBase = Number(v.starting_count);
+      if (v.capacity) liveVenueCap = Number(v.capacity);
+      if (!venueBanner) return;
       const col = v.state === 'FULL' ? '#FCA5A5' : v.state === 'WARNING' ? '#FDE68A' : '#86EFAC';
-      venueBanner.innerHTML = `Venue inside: <strong style="color:${col};">${v.inside} / ${v.capacity} (${v.state})</strong> · <a href="/gate-display?token=${encodeURIComponent(v.display_token || '')}" target="_blank" rel="noopener" style="color:var(--orange-primary);text-decoration:underline;">Open Gate Display &nearr;</a>`;
+      venueBanner.innerHTML = `Venue total: <strong style="color:${col};">${v.inside} / ${v.capacity} (${v.state})</strong> [Hall base ${v.starting_count ?? 0} + IN ${v.gate_in ?? 0} &minus; OUT ${v.gate_out ?? 0}] · <a href="/gate-display?token=${encodeURIComponent(v.display_token || '')}" target="_blank" rel="noopener" style="color:var(--orange-primary);text-decoration:underline;">Open Gate Display &nearr;</a>`;
     }
-    apiFetch('/api/venue/status').then(renderVenueLine).catch(() => {});
+    apiFetch('/api/venue/status').then(renderVenueLine).catch(() => { });
 
     const s2VidCtrl = document.getElementById('s2Video');
-    document.getElementById('s2PlayBtn')?.addEventListener('click', () => s2VidCtrl?.play().catch(() => {}));
+    document.getElementById('s2PlayBtn')?.addEventListener('click', () => s2VidCtrl?.play().catch(() => { }));
     document.getElementById('s2PauseBtn')?.addEventListener('click', () => s2VidCtrl?.pause());
     document.getElementById('s2RestartBtn')?.addEventListener('click', () => {
-      if (s2VidCtrl) { s2VidCtrl.currentTime = 0; s2VidCtrl.play().catch(() => {}); }
+      if (s2VidCtrl) { s2VidCtrl.currentTime = 0; s2VidCtrl.play().catch(() => { }); }
     });
     document.querySelectorAll('.s2-speed').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -458,32 +463,38 @@ export async function mountDemo(container, sharedState) {
 
     function updateCards(tel) {
       if (isGate && tel.gate) {
+        const gIn = Number(tel.gate.in || 0);
+        const gOut = Number(tel.gate.out || 0);
+        const totalInside = Math.max(0, liveHallBase + gIn - gOut);
         hudRow.innerHTML = `
-          <span class="cw-badge badge-neutral">IN ${tel.gate.in}</span>
-          <span class="cw-badge badge-neutral">OUT ${tel.gate.out}</span>
-          <span class="cw-badge badge-warn">INSIDE ${tel.gate.inside}</span>
+          <span class="cw-badge badge-neutral">HALL ${liveHallBase}</span>
+          <span class="cw-badge badge-neutral">IN +${gIn}</span>
+          <span class="cw-badge badge-neutral">OUT -${gOut}</span>
+          <span class="cw-badge ${totalInside >= liveVenueCap ? 'badge-crit' : 'badge-warn'}">TOTAL ${totalInside}/${liveVenueCap}</span>
         `;
         metricsCard.innerHTML = `
-          <div style="font-size:0.78rem;color:var(--text-secondary);">Virtual Gate Line Counts</div>
-          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:8px;">
-            <div><div style="font-size:0.72rem;color:var(--text-muted);">IN</div><strong style="font-size:1.5rem;color:var(--orange-primary);">${tel.gate.in}</strong></div>
-            <div><div style="font-size:0.72rem;color:var(--text-muted);">OUT</div><strong style="font-size:1.5rem;">${tel.gate.out}</strong></div>
-            <div><div style="font-size:0.72rem;color:var(--text-muted);">Inside</div><strong style="font-size:1.5rem;color:#FCD34D;">${tel.gate.inside}</strong></div>
+          <div style="font-size:0.78rem;color:var(--text-secondary);">Hall Baseline + Virtual Gate Line</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px;">
+            <div><div style="font-size:0.72rem;color:var(--text-muted);">Initial Hall</div><strong style="font-size:1.35rem;">${liveHallBase}</strong></div>
+            <div><div style="font-size:0.72rem;color:var(--text-muted);">Total Inside</div><strong style="font-size:1.45rem;color:${totalInside >= liveVenueCap ? '#EF4444' : '#FCD34D'};">${totalInside}/${liveVenueCap}</strong></div>
+            <div><div style="font-size:0.72rem;color:var(--text-muted);">Gate IN</div><strong style="font-size:1.35rem;color:var(--orange-primary);">+${gIn}</strong></div>
+            <div><div style="font-size:0.72rem;color:var(--text-muted);">Gate OUT</div><strong style="font-size:1.35rem;">-${gOut}</strong></div>
           </div>
         `;
       } else {
         const riskCls = tel.risk_level === 'CRITICAL' ? 'badge-crit' : tel.risk_level === 'HIGH' ? 'badge-warn' : 'badge-ok';
         hudRow.innerHTML = `
-          <span class="cw-badge badge-neutral">${tel.count ?? 0} / ${tel.capacity ?? 12}</span>
+          <span class="cw-badge badge-neutral">Hall ${tel.count ?? 0} / ${tel.capacity ?? 12}</span>
           <span class="cw-badge ${riskCls}">Risk: ${tel.risk_level || 'LOW'}</span>
         `;
         metricsCard.innerHTML = `
           <div style="font-size:0.78rem;color:var(--text-secondary);">Hall Crowd &amp; Posture Telemetry</div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px;">
-            <div><div style="font-size:0.72rem;color:var(--text-muted);">Headcount</div><strong style="font-size:1.5rem;color:var(--orange-primary);">${tel.count ?? 0}/${tel.capacity ?? 12}</strong></div>
-            <div><div style="font-size:0.72rem;color:var(--text-muted);">Peak Density</div><strong style="font-size:1.4rem;">${tel.peak_density ?? 0}</strong></div>
+            <div><div style="font-size:0.72rem;color:var(--text-muted);">Hall Headcount</div><strong style="font-size:1.45rem;color:var(--orange-primary);">${tel.count ?? 0}/${tel.capacity ?? 12}</strong></div>
+            <div><div style="font-size:0.72rem;color:var(--text-muted);">Initial Baseline</div><strong style="font-size:1.4rem;">${liveHallBase}</strong></div>
+            <div><div style="font-size:0.72rem;color:var(--text-muted);">Peak Density</div><strong style="font-size:1.2rem;">${tel.peak_density ?? 0}</strong></div>
             <div><div style="font-size:0.72rem;color:var(--text-muted);">Speed</div><strong style="font-size:1.1rem;">${tel.median_speed ?? '--'} bh/s</strong></div>
-            <div><div style="font-size:0.72rem;color:var(--text-muted);">Alerts</div><strong style="font-size:1.0rem;color:#FCA5A5;">${escapeHtml((tel.active_alerts || []).join(', ') || 'None')}</strong></div>
+            <div style="grid-column:1/-1;"><div style="font-size:0.72rem;color:var(--text-muted);">Alerts</div><strong style="font-size:0.95rem;color:#FCA5A5;">${escapeHtml((tel.active_alerts || []).join(', ') || 'None')}</strong></div>
           </div>
         `;
       }
@@ -625,7 +636,7 @@ export async function mountDemo(container, sharedState) {
         const seekAndPlay = () => {
           const dur = Number.isFinite(vidEl.duration) && vidEl.duration > 0 ? vidEl.duration : rawSeek + 1;
           vidEl.currentTime = Math.min(Math.max(0, rawSeek), Math.max(0, dur - 0.1));
-          vidEl.play().catch(() => {});
+          vidEl.play().catch(() => { });
           drawBox();
         };
         let curPath = '';

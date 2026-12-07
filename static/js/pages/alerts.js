@@ -67,8 +67,8 @@ export async function mountAlerts(container, sharedState) {
           <div class="cw-card" style="padding:14px 18px;display:grid;grid-template-columns:160px 1fr auto;gap:16px;align-items:center;">
             <div style="aspect-ratio:16/10;background:#111212;border-radius:12px;overflow:hidden;cursor:${a.snapshot_url ? 'pointer' : 'default'};" class="al-thumb" data-url="${escapeHtml(a.snapshot_url || '')}" data-title="${escapeHtml(a.message)}">
               ${a.snapshot_url
-                ? `<img src="${withToken(a.snapshot_url)}" alt="Snapshot" style="width:100%;height:100%;object-fit:cover;"/>`
-                : '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:0.75rem;color:var(--text-muted);">No snapshot</div>'}
+            ? `<img src="${withToken(a.snapshot_url)}" alt="Snapshot" style="width:100%;height:100%;object-fit:cover;"/>`
+            : '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:0.75rem;color:var(--text-muted);">No snapshot</div>'}
             </div>
 
             <div style="min-width:0;">
@@ -141,7 +141,7 @@ export async function mountAlerts(container, sharedState) {
   });
 
   sharedState.onAlertsEvent = (msg) => {
-    if (msg.type === 'alert' || msg.type === 'alert_updated') loadAlerts();
+    if (msg.type === 'alert' || msg.type === 'alert_updated' || msg.type === 'alerts_resolved') loadAlerts();
   };
 
   await loadAlerts();

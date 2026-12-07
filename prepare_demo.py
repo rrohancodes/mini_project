@@ -38,6 +38,7 @@ from core.db import (
     db_create_alert,
     db_create_camera,
     db_insert_occupancy_sample,
+    db_latch_hall_baseline,
     db_list_cameras,
     db_set_camera_runtime,
     db_update_camera,
@@ -360,6 +361,18 @@ def prepare_role_cache(
     return payload
 
 
+def _compute_initial_hall_baseline(hall_frames: List[Dict[str, Any]], gt: Dict[str, Any]) -> int:
+    if gt.get("hall_baseline") is not None:
+        return max(0, int(gt["hall_baseline"]))
+    if gt.get("starting_count") is not None:
+        return max(0, int(gt["starting_count"]))
+    initial_counts = [int(f.get("count", 0)) for f in (hall_frames or [])[:15] if int(f.get("count", 0)) > 0]
+    if initial_counts:
+        initial_counts.sort()
+        return int(initial_counts[len(initial_counts) // 2])
+    return int(hall_frames[0].get("count", 0)) if hall_frames else 0
+
+
 def run_prepare_demo(
     company_id: str = "demo",
     *,
@@ -368,21 +381,68 @@ def run_prepare_demo(
     hall_capacity: int = 12,
     progress_cb: Optional[Callable[[str, int], None]] = None,
 ) -> Dict[str, Any]:
-    """Ensure demo cameras exist and pre-analyze both Gate and Hall demo clips."""
+    """Ensure demo cameras exist, detect initial Hall baseline first, then pre-analyze Gate + Hall."""
     cams = ensure_demo_cameras(company_id=company_id, hall_capacity=hall_capacity, force_demo_paths=False)
+    gt = _load_ground_truth()
     t0 = time.perf_counter()
-    gate_res = prepare_role_cache("gate", cams["gate"], company_id, mock_mode=mock_mode, reanalyze=reanalyze, progress_cb=progress_cb)
+
+    # 1. Analyze Hall first so initial existing Hall occupancy seeds starting_count
     hall_res = prepare_role_cache("hall", cams["hall"], company_id, mock_mode=mock_mode, reanalyze=reanalyze, progress_cb=progress_cb)
+    hall_baseline = _compute_initial_hall_baseline(hall_res.get("frames", []), gt)
+    db_latch_hall_baseline(
+        company_id,
+        hall_baseline,
+        actor_email="prepare_demo:hall",
+        reason=f"Initial Hall count from {hall_res['source_file']}",
+        force=True,
+    )
+
+    # 2. Analyze Gate and compute consistent Total Inside = hall_baseline + IN - OUT across every frame
+    gate_res = prepare_role_cache("gate", cams["gate"], company_id, mock_mode=mock_mode, reanalyze=reanalyze, progress_cb=progress_cb)
+
+    hall_res["hall_baseline"] = hall_baseline
+    gate_res["hall_baseline"] = hall_baseline
+    for fr in gate_res.get("frames", []):
+        g = fr.get("gate")
+        if isinstance(g, dict):
+            fr["hall_baseline"] = hall_baseline
+            fr["venue_inside"] = max(0, hall_baseline + int(g.get("in") or 0) - int(g.get("out") or 0))
+    for fr in hall_res.get("frames", []):
+        fr["hall_baseline"] = hall_baseline
+
+    (DEMO_CACHE_DIR / f"{company_id}_hall_replay.json").write_text(json.dumps(hall_res), encoding="utf-8")
+    (DEMO_CACHE_DIR / f"{company_id}_gate_replay.json").write_text(json.dumps(gate_res), encoding="utf-8")
+
+    # Sync Gate runtime summary inside count consistently
+    gate_counts = dict(gate_res.get("summary", {}).get("gate") or {"in": 0, "out": 0, "inside": 0, "net": 0})
+    gate_counts["inside"] = max(0, hall_baseline + int(gate_counts.get("in") or 0) - int(gate_counts.get("out") or 0))
+    gate_last = gate_res.get("frames", [])[-1] if gate_res.get("frames") else {}
+    db_set_camera_runtime(
+        cams["gate"]["id"],
+        status="online",
+        last_frame_at=utc_now_iso(),
+        latest_metrics={
+            "count": gate_last.get("count", 0),
+            "capacity": cams["gate"].get("capacity", 50),
+            "peak_density": gate_res.get("summary", {}).get("peak_density", 0.0),
+            "risk_level": gate_res.get("summary", {}).get("risk_level", "LOW"),
+            "median_speed": gate_res.get("summary", {}).get("median_speed"),
+            "gate": gate_counts,
+            "fps": gate_res.get("fps", 25.0),
+        },
+    )
+
     dt = round(time.perf_counter() - t0, 2)
     return {
         "company_id": company_id,
         "elapsed_s": dt,
+        "hall_baseline": hall_baseline,
         "gate": {
             "camera_id": cams["gate"]["id"],
             "source_file": gate_res["source_file"],
             "source_fallback": gate_res["source_fallback"],
             "frames_cached": len(gate_res["frames"]),
-            "gate_counts": gate_res["summary"].get("gate"),
+            "gate_counts": gate_counts,
         },
         "hall": {
             "camera_id": cams["hall"]["id"],

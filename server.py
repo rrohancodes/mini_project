@@ -81,6 +81,7 @@ from core.db import (
     db_get_venue_status,
     db_insert_job,
     db_insert_occupancy_sample,
+    db_latch_hall_baseline,
     db_list_alerts,
     db_list_cameras,
     db_list_venue_audit,
@@ -1534,6 +1535,7 @@ def preanalyze_demo_footage(payload: DemoPreanalyzePayload = DemoPreanalyzePaylo
             state["gate_pct"] = 100
             state["hall_pct"] = 100
             state["status"] = "done"
+            evaluate_venue_capacity_alerts(cid, broadcast=True)
             alert_hub.broadcast_threadsafe(cid, {"type": "kpi", "summary": get_analytics_summary(cid)})
         except Exception as exc:
             log.exception("Demo pre-analysis failed for %s", cid)
@@ -1564,7 +1566,12 @@ def get_demo_overlays(role: str, claims: Dict[str, Any] = Depends(get_current_cl
     cache_file = DEMO_CACHE_DIR / f"{cid}_{role}_replay.json"
     if not cache_file.exists():
         raise HTTPException(status_code=404, detail=f"No cached overlay replay for '{role}'. Run Pre-analyze footage first.")
-    return JSONResponse(json.loads(cache_file.read_text(encoding="utf-8")))
+    data = json.loads(cache_file.read_text(encoding="utf-8"))
+    st = db_get_venue_status(cid)
+    data["venue_status"] = st
+    if "hall_baseline" not in data:
+        data["hall_baseline"] = st.get("starting_count", 0)
+    return JSONResponse(data)
 
 
 @app.get("/api/snapshots/thumb/{thumb_name}")
@@ -1688,6 +1695,7 @@ def put_venue_capacity(payload: VenueCapacityPayload, claims: Dict[str, Any] = D
         mismatch_tolerance=payload.mismatch_tolerance,
     )
     st = evaluate_venue_capacity_alerts(cid, broadcast=True)
+    alert_hub.broadcast_threadsafe(cid, {"type": "kpi", "summary": get_analytics_summary(cid)})
     return {"venue": st}
 
 
@@ -1702,6 +1710,7 @@ def post_venue_adjust(payload: VenueAdjustPayload, claims: Dict[str, Any] = Depe
         reason=payload.reason,
     )
     st = evaluate_venue_capacity_alerts(cid, broadcast=True)
+    alert_hub.broadcast_threadsafe(cid, {"type": "kpi", "summary": get_analytics_summary(cid)})
     return {"venue": st}
 
 
@@ -1711,6 +1720,7 @@ def post_venue_reset(payload: VenueResetPayload = VenueResetPayload(), claims: D
     camera_manager.reset_gate_sessions(cid)
     db_reset_venue_counts(cid, actor_email=claims.get("email", "admin"), reason=payload.reason)
     st = evaluate_venue_capacity_alerts(cid, broadcast=True)
+    alert_hub.broadcast_threadsafe(cid, {"type": "kpi", "summary": get_analytics_summary(cid)})
     return {"venue": st}
 
 
@@ -1726,17 +1736,18 @@ def post_venue_simulate_gate_in(payload: VenueSimGateInPayload = VenueSimGateInP
         gate_cam = next((c for c in cams if c.get("role") == "gate"), None)
     if not gate_cam:
         raise HTTPException(status_code=404, detail="No gate camera configured.")
+    before_st = db_get_venue_status(cid)
     metrics = dict(gate_cam.get("latest_metrics") or {})
     g = dict(metrics.get("gate") or {"in": 0, "out": 0, "inside": 0, "net": 0})
     g["in"] = int(g.get("in") or 0) + int(payload.count)
-    g["inside"] = max(0, g["in"] - int(g.get("out") or 0))
     g["net"] = g["in"] - int(g.get("out") or 0)
+    g["inside"] = max(0, int(before_st.get("starting_count") or 0) + g["net"])
     metrics["gate"] = g
     db_set_camera_runtime(gate_cam["id"], status="online", last_frame_at=utc_now_iso(), latest_metrics=metrics)
     db_insert_occupancy_sample(
         company_id=cid,
         camera_id=gate_cam["id"],
-        headcount=int(metrics.get("count") or 0),
+        headcount=g["inside"],
         peak_density=float(metrics.get("peak_density") or 0.0),
         median_speed=metrics.get("median_speed"),
         gate_in=g["in"],
@@ -1745,7 +1756,31 @@ def post_venue_simulate_gate_in(payload: VenueSimGateInPayload = VenueSimGateInP
     )
     db_log_venue_audit(cid, claims.get("email", "admin"), "simulate_gate_in", g["in"] - payload.count, g["in"], f"+{payload.count} simulated IN")
     st = evaluate_venue_capacity_alerts(cid, camera_id=gate_cam["id"], broadcast=True)
+    alert_hub.broadcast_threadsafe(cid, {"type": "kpi", "summary": get_analytics_summary(cid)})
     return {"venue": st, "gate": g}
+
+
+@app.post("/api/venue/sync-hall-baseline")
+def post_sync_hall_baseline(claims: Dict[str, Any] = Depends(get_current_claims)):
+    """Capture current Hall camera headcount as initial venue starting_count."""
+    cid = claims["company_id"]
+    st = db_get_venue_status(cid)
+    hall_cnt = st.get("hall_headcount")
+    if hall_cnt is None:
+        hall_cache = DEMO_CACHE_DIR / f"{cid}_hall_replay.json"
+        if hall_cache.exists():
+            try:
+                hc = json.loads(hall_cache.read_text(encoding="utf-8"))
+                frames = hc.get("frames") or []
+                hall_cnt = hc.get("hall_baseline") if hc.get("hall_baseline") is not None else (frames[0].get("count", 0) if frames else 0)
+            except Exception:
+                hall_cnt = 0
+        else:
+            hall_cnt = 0
+    db_latch_hall_baseline(cid, int(hall_cnt), actor_email=claims.get("email", "admin"), reason="Synced baseline from Hall count", force=True)
+    st = evaluate_venue_capacity_alerts(cid, broadcast=True)
+    alert_hub.broadcast_threadsafe(cid, {"type": "kpi", "summary": get_analytics_summary(cid)})
+    return {"venue": st}
 
 
 @app.get("/api/venue/audit")
@@ -1761,6 +1796,9 @@ def get_venue_display(token: str = Query(..., min_length=8)):
     st = db_get_venue_status(comp["id"])
     return {
         "company_name": st["company_name"],
+        "starting_count": st["starting_count"],
+        "gate_in": st["gate_in"],
+        "gate_out": st["gate_out"],
         "inside": st["inside"],
         "capacity": st["capacity"],
         "free": st["free"],

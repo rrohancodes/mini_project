@@ -317,17 +317,22 @@ export async function mountCameras(container) {
       const errBox = document.getElementById('calErrSummary');
       if (!box) return;
       try {
-        const res = await apiFetch(`/api/cameras/${draft.id}/gate-events`);
+        const [res, ven] = await Promise.all([
+          apiFetch(`/api/cameras/${draft.id}/gate-events`),
+          apiFetch('/api/venue/status').catch(() => null),
+        ]);
         const cnt = res.counts || { in: 0, out: 0, inside: 0 };
+        const baseHall = Number(ven?.starting_count || 0);
+        const totalIn = Math.max(0, baseHall + Number(cnt.in || 0) - Number(cnt.out || 0));
         const rIn = parseInt(document.getElementById('calRealIn')?.value || '', 10);
         const rOut = parseInt(document.getElementById('calRealOut')?.value || '', 10);
         if (errBox) {
           if (!Number.isNaN(rIn) || !Number.isNaN(rOut)) {
             const eIn = Number.isNaN(rIn) ? '--' : (cnt.in - rIn);
             const eOut = Number.isNaN(rOut) ? '--' : (cnt.out - rOut);
-            errBox.innerHTML = `Detected <strong>${cnt.in}/${cnt.out}</strong> · Err IN: <strong>${eIn}</strong>, OUT: <strong>${eOut}</strong>`;
+            errBox.innerHTML = `Detected <strong>+${cnt.in}/-${cnt.out}</strong> (Total: <strong>${totalIn}</strong>) · Err IN: <strong>${eIn}</strong>, OUT: <strong>${eOut}</strong>`;
           } else {
-            errBox.innerHTML = `Detected IN: <strong>${cnt.in}</strong> · OUT: <strong>${cnt.out}</strong>`;
+            errBox.innerHTML = `IN: <strong>+${cnt.in}</strong> · OUT: <strong>-${cnt.out}</strong> · Hall Base: <strong>${baseHall}</strong> · Total: <strong>${totalIn}</strong>`;
           }
         }
         const evs = res.events || [];

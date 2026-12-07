@@ -319,6 +319,23 @@ class TestLiveWebSocketAndTenancyE2E(unittest.TestCase):
                 a_audit = (await client.get("/api/venue/audit", headers={"Authorization": f"Bearer {ta}"})).json()["audit"]
                 self.assertGreaterEqual(len(a_audit), 4)
 
+                # Initial Hall baseline + Gate IN adds + Gate OUT subtracts consistently across summary & venue/status
+                await client.put("/api/venue/capacity", headers={"Authorization": f"Bearer {ta}"}, json={"capacity": 100})
+                await client.post("/api/venue/adjust", headers={"Authorization": f"Bearer {ta}"}, json={"starting_count": 70, "reason": "Hall initial 70"})
+                sim3 = (await client.post("/api/venue/simulate-gate-in", headers={"Authorization": f"Bearer {ta}"}, json={"count": 3})).json()["venue"]
+                self.assertEqual(sim3["starting_count"], 70)
+                self.assertEqual(sim3["gate_in"], 3)
+                self.assertEqual(sim3["inside"], 73)
+                sum3 = (await client.get("/api/analytics/summary", headers={"Authorization": f"Bearer {ta}"})).json()
+                self.assertEqual(sum3["inside_now"], 73)
+                self.assertEqual(sum3["starting_count"], 70)
+                self.assertEqual(sum3["gate_in"], 3)
+                # Manual exit (-1) subtracts from 73 -> 72 consistently
+                sub1 = (await client.post("/api/venue/adjust", headers={"Authorization": f"Bearer {ta}"}, json={"delta": -1})).json()["venue"]
+                self.assertEqual(sub1["inside"], 72)
+                sum_sub = (await client.get("/api/analytics/summary", headers={"Authorization": f"Bearer {ta}"})).json()
+                self.assertEqual(sum_sub["inside_now"], 72)
+
         try:
             asyncio.run(_verify())
         finally:
