@@ -346,9 +346,33 @@ Measured outputs stored in [results/evaluation.md](results/evaluation.md) and [r
 > [!IMPORTANT]
 > Keep the Colab browser tab active during presentations so Colab does not idle-disconnect.
 
-### Option B: Local CPU (`--mock` Mode)
+### Option B: Local Real Inference (Full YOLOv8 + MediaPipe + OpenCLIP Pipeline)
+1. **Create a virtual environment & install dependencies** *(Python 3.10–3.12 recommended; if you have an NVIDIA GPU, install CUDA-enabled PyTorch first from pytorch.org)*:
+   ```bash
+   python -m venv .venv
+   # Windows PowerShell: .venv\Scripts\Activate.ps1   |   Linux/macOS: source .venv/bin/activate
+   pip install --upgrade pip
+   pip install -r requirements.txt
+   ```
+2. **Configure environment (optional):**
+   ```bash
+   cp .env.example .env   # On Windows: copy .env.example .env
+   ```
+   *(On CPU-only machines without an NVIDIA GPU, set `LOW_POWER_MODE=1` in `.env` to use `yolov8n.pt` @ `480px`.)*
+3. **Verify models, weights, FFmpeg & demo videos:**
+   ```bash
+   python preflight.py
+   python selftest.py
+   ```
+4. **Pre-analyze demo footage & start the server:**
+   ```bash
+   python prepare_demo.py --reanalyze
+   python server.py --port 8000
+   ```
+5. Open `http://localhost:8000/app#demo` in Chrome/Edge (`demo@crowdwatch.ai` / `demo123`, or register a new organization).
+
+### Option C: Local Lightweight `--mock` Mode (No GPU / ML Weights Required)
 ```bash
-pip install -r requirements.txt
 python preflight.py --mock
 python prepare_demo.py --mock --reanalyze
 python server.py --mock --port 8000
