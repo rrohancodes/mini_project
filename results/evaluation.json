@@ -1,0 +1,76 @@
+{
+  "mode": "MOCK (CPU)",
+  "generated_at": "2026-12-08T12:49:57Z",
+  "videos": {
+    "gate": "gate.mp4",
+    "gate_fallback": false,
+    "hall": "hall.mp4",
+    "hall_fallback": false
+  },
+  "gate_counts": {
+    "in": 16,
+    "out": 16,
+    "inside": 12,
+    "net": 0
+  },
+  "ground_truth": {
+    "gate_in": null,
+    "gate_out": null,
+    "in_error": null,
+    "out_error": null
+  },
+  "hall_summary": {
+    "camera_id": "4123f4759f7f",
+    "source_file": "hall.mp4",
+    "source_fallback": false,
+    "frames_cached": 360,
+    "max_people": 17,
+    "risk_level": "CRITICAL",
+    "events": 17
+  },
+  "hall_baseline": 12,
+  "stage_timings_ms": {
+    "decode_ms": 7.84,
+    "detect_ms": 0.1,
+    "track_density_ms": 2.68,
+    "pose_ms": 0.2,
+    "clip_ms": 0.68,
+    "end_to_end_fps": 92.5
+  },
+  "ws_dual_camera": {
+    "gate": {
+      "avg_latency_ms": 36.8,
+      "avg_fps": 184.1
+    },
+    "hall": {
+      "avg_latency_ms": 55.6,
+      "avg_fps": 127.8
+    }
+  },
+  "search_red_hoodie_top3": [
+    {
+      "source_role": "hall",
+      "video_url": "/api/demo/video/hall",
+      "match_score": 14,
+      "timestamp_s": 9.08
+    },
+    {
+      "source_role": "hall",
+      "video_url": "/api/demo/video/hall",
+      "match_score": 13,
+      "timestamp_s": 1.04
+    },
+    {
+      "source_role": "hall",
+      "video_url": "/api/demo/video/hall",
+      "match_score": 12,
+      "timestamp_s": 10.08
+    }
+  ],
+  "fall_alerts": [
+    {
+      "message": "FALL DETECTED (Track ID:34) (13.83s)",
+      "snapshot": "snap_569addee427b_90be066618.jpg"
+    }
+  ]
+}

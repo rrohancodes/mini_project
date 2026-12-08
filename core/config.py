@@ -13,6 +13,12 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv(BASE_DIR / ".env", override=False)
+except Exception:
+    pass
+
 
 def resolve_data_dir() -> Path:
     env_dir = os.environ.get("DATA_DIR") or os.environ.get("CROWD_DATA_DIR")
@@ -81,3 +87,10 @@ def get_jwt_secret() -> str:
 JWT_SECRET = get_jwt_secret()
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = int(os.environ.get("JWT_EXPIRE_HOURS", "24"))
+
+# Runtime & Deployment Settings (configurable via .env)
+HOST = os.environ.get("CROWDWATCH_HOST", "0.0.0.0")
+PORT = int(os.environ.get("CROWDWATCH_PORT", os.environ.get("PORT", "8000")))
+DEMO_MODE = os.environ.get("DEMO_MODE", "1").strip().lower() in ("1", "true", "yes", "on")
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "250"))
+LOW_POWER_MODE = os.environ.get("LOW_POWER_MODE", "0").strip().lower() in ("1", "true", "yes", "on")

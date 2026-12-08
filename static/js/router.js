@@ -105,6 +105,10 @@ async function hydrateAppShell() {
       serverStatusPill.textContent = info.mock ? 'MOCK ONLINE' : 'LIVE GPU ONLINE';
       serverStatusPill.className = info.mock ? 'cw-badge badge-warn' : 'cw-badge badge-ok';
     }
+    const demoNavBtn = document.querySelector('.nav-rail-btn[data-page="demo"]');
+    if (demoNavBtn && info.demo_mode === false) {
+      demoNavBtn.style.display = 'none';
+    }
   } catch {
     if (serverStatusPill) {
       serverStatusPill.textContent = 'OFFLINE';

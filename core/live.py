@@ -42,7 +42,7 @@ import numpy as np
 from fastapi import WebSocket
 
 from core.analytics import get_analytics_summary
-from core.config import BASE_DIR, DEMO_VIDEOS_DIR, LEGACY_UPLOADS_DIR, SNAPSHOTS_DIR, UPLOADS_DIR, resolve_demo_video_path
+from core.config import BASE_DIR, DEMO_VIDEOS_DIR, LEGACY_UPLOADS_DIR, LOW_POWER_MODE, SNAPSHOTS_DIR, UPLOADS_DIR, resolve_demo_video_path
 from core.db import (
     db_company_owns_upload,
     db_create_alert,
@@ -269,13 +269,15 @@ class CameraSession:
             mock_mode=mock_mode,
         )
 
+        live_model = os.environ.get("CROWDWATCH_LIVE_MODEL", "yolov8n.pt" if LOW_POWER_MODE else "yolov8s.pt")
+        live_imgsz = 480 if LOW_POWER_MODE else 640
         self.analyzer = CrowdAnalyzer(
             camera_id=self.camera_id,
             company_id=self.company_id,
             role=self.role,
-            model_name="yolov8s.pt" if not mock_mode else "yolov8m.pt",
+            model_name=live_model if not mock_mode else "yolov8m.pt",
             conf=float(cam_cfg.get("conf", 0.25)),
-            imgsz=640,
+            imgsz=live_imgsz,
             density_alert=float(cam_cfg.get("density_alert", 0.66)),
             capacity=int(cam_cfg.get("capacity", 50)),
             src_fps=10.0,
@@ -492,6 +494,13 @@ class CameraSessionManager:
             for s in self._sessions.values():
                 if s.company_id == company_id and s.analyzer.gate_counter is not None:
                     s.analyzer.gate_counter = GateCounter.from_config(s.cam_cfg.get("counting_line"))
+
+    def simulate_gate_in(self, company_id: str, count: int) -> None:
+        """Increment in_count on active live gate sessions so DB and WS streams stay in sync."""
+        with self._lock:
+            for s in self._sessions.values():
+                if s.company_id == company_id and s.analyzer.gate_counter is not None:
+                    s.analyzer.gate_counter.in_count += int(count)
 
     def get_or_create_session(self, cam_cfg: Dict[str, Any], mock_mode: bool = False) -> CameraSession:
         cid = cam_cfg["id"]

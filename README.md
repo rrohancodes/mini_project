@@ -4,6 +4,19 @@
 
 All existing batch video analysis capabilities (YOLOv8 + ByteTrack density heatmaps, body-height-normalized speed `bh/s`, SHA-256 caching, HTTP `206` Range streaming, CSV export, and `--mock` CPU demo mode) run through one unified in-process `CrowdAnalyzer` engine alongside live multi-camera WebSocket telemetry and a Two-Stage Presenter Demo.
 
+### Documentation & Release Assets
+- [Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) · [API Reference (`docs/API.md`)](docs/API.md) · [Troubleshooting (`docs/TROUBLESHOOTING.md`)](docs/TROUBLESHOOTING.md)
+- [Demo Script (`docs/DEMO_SCRIPT.md`)](docs/DEMO_SCRIPT.md) · [Known Limitations (`docs/LIMITATIONS.md`)](docs/LIMITATIONS.md) · [Evaluation Report (`results/evaluation.md`)](results/evaluation.md) · [Changelog (`CHANGELOG.md`)](CHANGELOG.md)
+
+### Screenshots
+| Landing | Live Dashboard & Capacity | Gate Display (`/gate-display`) |
+| :---: | :---: | :---: |
+| ![Landing](docs/images/landing.png) | ![Dashboard](docs/images/dashboard.png) | ![Gate Display](docs/images/gate_display.png) |
+
+| Guided Demo (`Play Both`) | Person Search (`Jump to timestamp`) |
+| :---: | :---: |
+| ![Demo](docs/images/demo.png) | ![Search](docs/images/search.png) |
+
 ---
 
 ## System Architecture
@@ -232,3 +245,24 @@ python benchmark.py --frames 50 [--mock]     # Stage-by-stage ms/FPS telemetry
 - **MediaPipe Pose on Small / Occluded Crops**: Below ~64px height or in heavy crowd overlap, MediaPipe landmarks may not resolve and `FallDetector` falls back to bounding-box aspect + drop heuristics, where sitting/crouching near the floor can resemble a fall without careful `fall_sensitivity` calibration.
 - **Tunnel Latency & Colab Quotas**: Free Cloudflare Quick Tunnel bandwidth varies by network, and Colab free-tier T4 runtimes hibernate if the tab closes or stays idle.
 - **CPU `--mock` Mode**: Replaces GPU detection/pose/CLIP models with deterministic synthetic pedestrians and HSV histograms for hardware-free verification.
+
+---
+
+## Configuration (`.env.example`)
+Copy `.env.example` to `.env` to override defaults (`JWT_SECRET`, `DATA_DIR`, `DEMO_VIDEOS_DIR`, `DEMO_MODE`, `LOW_POWER_MODE`, `MAX_UPLOAD_MB`, `CROWDWATCH_MODEL`, `CROWDWATCH_LIVE_MODEL`, `CROWDWATCH_PORT`). When `JWT_SECRET` is omitted, a random secret is generated and persisted under `DATA_DIR/.jwt_secret`.
+
+---
+
+## Measured Results (`results/evaluation.md`)
+- **Latest Verified Local Run (`MOCK / CPU`):**
+  - `preflight.py --mock`: **8/8 PASS** (`preflight.py` real GPU: **6/8 PASS**, GPU/ML packages pending Colab T4)
+  - `selftest.py --mock`: **12/12 PASS** (headless Chrome CDP: `exc=0, console_err=0, net_fail=0, toasts=0, bbox_err=0.0`)
+  - `evaluate.py --mock` on `gate.mp4` + `hall.mp4`: Hall baseline `12`, Gate `IN=16, OUT=16, inside=12`, Fall alerts `1`, Dual-camera WS `36.8 ms / 55.6 ms` latency.
+  - Real T4 GPU accuracy & latency numbers are populated by running `python3 evaluate.py` in [colab_run.ipynb](colab_run.ipynb).
+
+---
+
+## Team & Acknowledgements
+- **Team:** Aditya Jha, Mayank Chopra, Rohan Kumar, Saurav Prasad Verma
+- **Project Guide:** Mr. J Kumara Swamy
+- **Institution:** Siddaganga Institute of Technology, Tumkur

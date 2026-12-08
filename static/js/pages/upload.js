@@ -61,7 +61,7 @@ export async function mountUpload(container) {
               <a id="upDlVideo" class="cw-btn cw-btn-ghost" download>Download H.264</a>
               <a id="upDlCsv" class="cw-btn cw-btn-ghost" download>Export Alerts CSV</a>
             </div>
-            <span id="upCacheBadge" class="cw-badge badge-warn" style="display:none;">SHA-256 CACHE HIT</span>
+            <span id="upCacheBadge" class="cw-badge badge-warn" style="display:none;">Cached sample result (SHA-256)</span>
           </div>
         </div>
 

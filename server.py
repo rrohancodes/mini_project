@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import queue
 import shutil
 import subprocess
@@ -55,8 +56,13 @@ from core.config import (
     DATA_DIR,
     DB_PATH,
     DEMO_CACHE_DIR,
+    DEMO_MODE,
     DEMO_VIDEOS_DIR,
+    HOST as CFG_HOST,
+    LOW_POWER_MODE,
+    MAX_UPLOAD_MB,
     OUTPUTS_DIR,
+    PORT as CFG_PORT,
     SNAPSHOTS_DIR,
     STATIC_DIR,
     THUMBNAILS_DIR,
@@ -118,13 +124,13 @@ log = logging.getLogger("crowdwatch")
 # -----------------------------------------------------------------------------
 parser = argparse.ArgumentParser(description="CrowdWatch — Neural Topology Mapping Server")
 parser.add_argument("--mock", action="store_true", help="Run in mock mode (no GPU/YOLO required)")
-parser.add_argument("--port", type=int, default=8000, help="Port to bind HTTP/WS server")
-parser.add_argument("--host", default="0.0.0.0", help="Host address to bind")
-parser.add_argument("--model", default="yolov8m.pt", help="YOLO model weights path")
-parser.add_argument("--imgsz", type=int, default=1280, help="Default inference resolution for uploaded videos")
-parser.add_argument("--capacity", type=int, default=500, help="Default venue capacity limit")
-parser.add_argument("--density-alert", type=float, default=0.66, help="Default density alert ratio")
-parser.add_argument("--conf", type=float, default=0.15, help="Default YOLO confidence threshold")
+parser.add_argument("--port", type=int, default=CFG_PORT, help="Port to bind HTTP/WS server")
+parser.add_argument("--host", default=CFG_HOST, help="Host address to bind")
+parser.add_argument("--model", default=os.environ.get("CROWDWATCH_MODEL", "yolov8m.pt"), help="YOLO model weights path")
+parser.add_argument("--imgsz", type=int, default=int(os.environ.get("CROWDWATCH_IMGSZ", "1280")), help="Default inference resolution for uploaded videos")
+parser.add_argument("--capacity", type=int, default=43, help="Default venue capacity limit")
+parser.add_argument("--density-alert", type=float, default=float(os.environ.get("CROWDWATCH_DENSITY_ALERT", "0.66")), help="Default density alert ratio")
+parser.add_argument("--conf", type=float, default=float(os.environ.get("CROWDWATCH_CONF", "0.15")), help="Default YOLO confidence threshold")
 args, _unknown = parser.parse_known_args()
 
 MOCK_MODE = bool(args.mock)
@@ -645,6 +651,9 @@ def get_info():
         "density_alert": DEFAULT_DENSITY_ALERT,
         "conf": DEFAULT_CONF,
         "data_dir": str(DATA_DIR),
+        "demo_mode": DEMO_MODE,
+        "low_power_mode": LOW_POWER_MODE,
+        "max_upload_mb": MAX_UPLOAD_MB,
         "privacy_notice": "Search uses appearance descriptions only, no face recognition.",
         "status": "ONLINE",
         "api_version": "v3.0-CrowdWatch",
@@ -1029,14 +1038,14 @@ async def upload_video(
     job_id = uuid.uuid4().hex[:12]
     saved_upload = UPLOADS_DIR / f"{job_id}{ext}"
 
-    MAX_BYTES = 100 * 1024 * 1024
+    MAX_BYTES = MAX_UPLOAD_MB * 1024 * 1024
     total_bytes = 0
     with open(saved_upload, "wb") as buf:
         while chunk := await video.read(1024 * 1024):
             total_bytes += len(chunk)
             if total_bytes > MAX_BYTES:
                 saved_upload.unlink(missing_ok=True)
-                raise HTTPException(status_code=413, detail="File payload exceeds 100MB upload limit.")
+                raise HTTPException(status_code=413, detail=f"File payload exceeds {MAX_UPLOAD_MB}MB upload limit.")
             buf.write(chunk)
 
     comp = db_get_company(company_id) or {}
@@ -1737,6 +1746,7 @@ def post_venue_simulate_gate_in(payload: VenueSimGateInPayload = VenueSimGateInP
     if not gate_cam:
         raise HTTPException(status_code=404, detail="No gate camera configured.")
     before_st = db_get_venue_status(cid)
+    camera_manager.simulate_gate_in(cid, payload.count)
     metrics = dict(gate_cam.get("latest_metrics") or {})
     g = dict(metrics.get("gate") or {"in": 0, "out": 0, "inside": 0, "net": 0})
     g["in"] = int(g.get("in") or 0) + int(payload.count)

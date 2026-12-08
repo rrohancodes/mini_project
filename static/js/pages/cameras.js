@@ -79,6 +79,7 @@ export async function mountCameras(container) {
                 <div style="display:flex;align-items:center;gap:8px;">
                   <strong style="font-size:1rem;">${escapeHtml(c.name)}</strong>
                   <span class="cw-badge badge-neutral" style="text-transform:uppercase;">${escapeHtml(c.role)}</span>
+                  ${c.source_type === 'simulated' ? '<span class="cw-badge badge-warn">Simulated</span>' : ''}
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;">
                   <span class="cw-badge ${c.status === 'online' ? 'badge-ok' : 'badge-neutral'}">${c.status === 'online' ? '● Online' : '● Offline'}</span>
@@ -345,7 +346,7 @@ export async function mountCameras(container) {
               <span style="color:var(--text-muted);">(${ev.pos?.[0]}, ${ev.pos?.[1]})</span>
             </div>`).join('')
           : 'No crossings logged yet.';
-      } catch {}
+      } catch { }
     }
     document.getElementById('calRefreshLogBtn')?.addEventListener('click', refreshCalEvents);
     document.getElementById('calRealIn')?.addEventListener('input', refreshCalEvents);

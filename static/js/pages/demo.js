@@ -26,6 +26,8 @@ export async function mountDemo(container, sharedState) {
   let devices = [];
   let cleanupStep = null;
   let pollTimer = null;
+  let replayMode = localStorage.getItem('cw_demo_replay_mode') === '1';
+  let playBothActive = false;
 
   async function loadStatus() {
     const [st, devs] = await Promise.all([
@@ -70,6 +72,10 @@ export async function mountDemo(container, sharedState) {
               </div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <label style="display:flex;align-items:center;gap:5px;font-size:0.78rem;color:var(--text-secondary);background:var(--bg-inset);padding:6px 10px;border-radius:10px;border:1px solid var(--border-subtle);cursor:pointer;">
+                <input type="checkbox" id="demoReplayToggle" ${replayMode ? 'checked' : ''}/> Replay Mode (Cache)
+              </label>
+              <button id="demoPlayBothBtn" class="cw-btn ${playBothActive ? 'cw-btn-primary' : 'cw-btn-ghost'}" style="padding:8px 14px;font-size:0.82rem;">Play Both (Gate + Hall)</button>
               <button id="demoLoadBtn" class="cw-btn cw-btn-ghost" style="padding:8px 14px;font-size:0.82rem;">Load demo footage</button>
               <button id="demoPreBtn" class="cw-btn cw-btn-primary" style="padding:8px 16px;font-size:0.82rem;">Pre-analyze footage</button>
               <button id="demoReanalyzeBtn" class="cw-btn cw-btn-ghost" style="padding:8px 14px;font-size:0.82rem;">Re-analyze</button>
@@ -99,9 +105,9 @@ export async function mountDemo(container, sharedState) {
         <div id="demoStepBody"></div>
 
         <!-- Bottom Back / Next Step Navigation -->
-        <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
           <button id="demoBackBtn" class="cw-btn cw-btn-ghost" ${activeStep <= 1 ? 'disabled' : ''}>&larr; Back</button>
-          <span style="font-size:0.82rem;color:var(--text-muted);">Step ${activeStep} of ${STEPS.length}</span>
+          <span style="font-size:0.78rem;color:var(--text-muted);">Step ${activeStep} of ${STEPS.length} &middot; Shortcuts: &larr;/&rarr; Step &middot; Space Play/Pause &middot; 1/2/4 Speed</span>
           <button id="demoNextBtn" class="cw-btn cw-btn-primary" ${activeStep >= STEPS.length ? 'disabled' : ''}>Next Step &rarr;</button>
         </div>
       </div>
@@ -114,15 +120,27 @@ export async function mountDemo(container, sharedState) {
   function bindTopControls() {
     document.querySelectorAll('.demo-step-pill').forEach((btn) => {
       btn.addEventListener('click', () => {
+        playBothActive = false;
         activeStep = parseInt(btn.dataset.step, 10);
         renderFrame();
       });
     });
     document.getElementById('demoBackBtn')?.addEventListener('click', () => {
+      playBothActive = false;
       if (activeStep > 1) { activeStep -= 1; renderFrame(); }
     });
     document.getElementById('demoNextBtn')?.addEventListener('click', () => {
+      playBothActive = false;
       if (activeStep < STEPS.length) { activeStep += 1; renderFrame(); }
+    });
+    document.getElementById('demoReplayToggle')?.addEventListener('change', (e) => {
+      replayMode = e.target.checked;
+      localStorage.setItem('cw_demo_replay_mode', replayMode ? '1' : '0');
+      renderFrame();
+    });
+    document.getElementById('demoPlayBothBtn')?.addEventListener('click', () => {
+      playBothActive = !playBothActive;
+      renderFrame();
     });
 
     document.getElementById('demoLoadBtn')?.addEventListener('click', async () => {
@@ -194,11 +212,111 @@ export async function mountDemo(container, sharedState) {
   async function mountActiveStep() {
     const body = document.getElementById('demoStepBody');
     if (!body) return;
+    if (playBothActive) {
+      cleanupStep = await renderPlayBoth(body);
+      return;
+    }
     if (activeStep === 1) cleanupStep = await renderStage1LiveCamera(body);
     else if (activeStep === 2) cleanupStep = await renderStage2VideoRole(body, 'gate');
     else if (activeStep === 3) cleanupStep = await renderStage2VideoRole(body, 'hall');
     else if (activeStep === 4) cleanupStep = await renderStage4Search(body);
     else if (activeStep === 5) cleanupStep = await renderStage5AlertsAnalytics(body);
+  }
+
+  async function renderPlayBoth(body) {
+    let gateReplay = null;
+    let hallReplay = null;
+    try {
+      [gateReplay, hallReplay] = await Promise.all([
+        apiFetch('/api/demo/overlays/gate').catch(() => null),
+        apiFetch('/api/demo/overlays/hall').catch(() => null),
+      ]);
+    } catch {}
+    if (!gateReplay || !hallReplay) {
+      body.innerHTML = `<div class="cw-card" style="padding:24px;text-align:center;color:var(--text-secondary);">Run <strong>Pre-analyze footage</strong> above first to enable synchronized Gate + Hall playback.</div>`;
+      return () => {};
+    }
+    const baseHall = Number(gateReplay?.venue_status?.starting_count ?? gateReplay?.hall_baseline ?? 0);
+    const vCap = Number(gateReplay?.venue_status?.capacity ?? 43);
+    body.innerHTML = `
+      <div class="cw-card" style="padding:18px;display:flex;flex-direction:column;gap:14px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+          <div>
+            <strong style="font-size:1.05rem;">Synchronized Gate + Hall Playback (Walking-Delay Comparison)</strong>
+            <div style="font-size:0.78rem;color:var(--text-secondary);">Simulated / cached replay comparing Gate entry flow against Hall occupancy</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <button id="pbPlayBtn" class="cw-btn cw-btn-primary" style="padding:6px 12px;font-size:0.78rem;">Play Both</button>
+            <button id="pbPauseBtn" class="cw-btn cw-btn-ghost" style="padding:6px 12px;font-size:0.78rem;">Pause Both</button>
+            <button id="pbRestartBtn" class="cw-btn cw-btn-ghost" style="padding:6px 12px;font-size:0.78rem;">Restart</button>
+            <button class="cw-pill pb-spd active" data-spd="1" style="padding:4px 9px;font-size:0.74rem;">x1</button>
+            <button class="cw-pill pb-spd" data-spd="2" style="padding:4px 9px;font-size:0.74rem;">x2</button>
+            <button class="cw-pill pb-spd" data-spd="4" style="padding:4px 9px;font-size:0.74rem;">x4</button>
+          </div>
+        </div>
+        <div id="pbSyncStats" class="cw-card" style="padding:10px 14px;background:var(--bg-inset);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;font-size:0.84rem;">
+          <span>Gate Total Inside: <strong id="pbGateInside">${baseHall}</strong> / ${vCap}</span>
+          <span>Hall Headcount: <strong id="pbHallCount">0</strong></span>
+          <span>Walking-Delay Delta: <strong id="pbDelta">0</strong></span>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
+          <div class="cam-stage">
+            <video id="pbGateVideo" controls autoplay loop muted playsinline src="${withToken('/api/demo/video/gate')}"></video>
+            <canvas id="pbGateCanvas" class="overlay-canvas"></canvas>
+            <div class="hud-top-row"><span class="cw-badge badge-live"><span class="live-dot"></span> GATE</span></div>
+          </div>
+          <div class="cam-stage">
+            <video id="pbHallVideo" controls autoplay loop muted playsinline src="${withToken('/api/demo/video/hall')}"></video>
+            <canvas id="pbHallCanvas" class="overlay-canvas"></canvas>
+            <div class="hud-top-row"><span class="cw-badge badge-live"><span class="live-dot"></span> HALL</span></div>
+          </div>
+        </div>
+      </div>
+    `;
+    const gv = document.getElementById('pbGateVideo');
+    const gc = document.getElementById('pbGateCanvas');
+    const hv = document.getElementById('pbHallVideo');
+    const hc = document.getElementById('pbHallCanvas');
+    let latestGateIn = baseHall;
+    let latestHallCnt = 0;
+    function updateDiff() {
+      const ge = document.getElementById('pbGateInside');
+      const he = document.getElementById('pbHallCount');
+      const de = document.getElementById('pbDelta');
+      if (ge) ge.textContent = latestGateIn;
+      if (he) he.textContent = latestHallCnt;
+      if (de) de.textContent = `${latestGateIn - latestHallCnt >= 0 ? '+' : ''}${latestGateIn - latestHallCnt} (walk-in lag)`;
+    }
+    const u1 = bindVideoOverlaySync(gv, gc, (mt) => {
+      const f = interpolateOverlayFrame(gateReplay.frames, mt);
+      if (!f) return;
+      drawTelemetryOverlay(gc, { role: 'gate', ...f }, { sourceW: gv.videoWidth || gateReplay.width || 640, sourceH: gv.videoHeight || gateReplay.height || 360, countingLine: gateReplay.counting_line });
+      if (f.gate) latestGateIn = Math.max(0, baseHall + Number(f.gate.in || 0) - Number(f.gate.out || 0));
+      updateDiff();
+    });
+    const u2 = bindVideoOverlaySync(hv, hc, (mt) => {
+      const f = interpolateOverlayFrame(hallReplay.frames, mt);
+      if (!f) return;
+      drawTelemetryOverlay(hc, { role: 'hall', ...f }, { sourceW: hv.videoWidth || hallReplay.width || 640, sourceH: hv.videoHeight || hallReplay.height || 360 });
+      latestHallCnt = Number(f.count || 0);
+      updateDiff();
+    });
+    document.getElementById('pbPlayBtn')?.addEventListener('click', () => { gv?.play().catch(() => {}); hv?.play().catch(() => {}); });
+    document.getElementById('pbPauseBtn')?.addEventListener('click', () => { gv?.pause(); hv?.pause(); });
+    document.getElementById('pbRestartBtn')?.addEventListener('click', () => {
+      if (gv) { gv.currentTime = 0; gv.play().catch(() => {}); }
+      if (hv) { hv.currentTime = 0; hv.play().catch(() => {}); }
+    });
+    document.querySelectorAll('.pb-spd').forEach((b) => {
+      b.addEventListener('click', () => {
+        document.querySelectorAll('.pb-spd').forEach((x) => x.classList.remove('active'));
+        b.classList.add('active');
+        const spd = parseFloat(b.dataset.spd || '1');
+        if (gv) gv.playbackRate = spd;
+        if (hv) hv.playbackRate = spd;
+      });
+    });
+    return () => { u1(); u2(); };
   }
 
   // --- STEP 1: LIVE CAMERA PROOF ---
@@ -366,7 +484,7 @@ export async function mountDemo(container, sharedState) {
                 ${cachedReplay ? `Cached instant replay synced to video timestamp (${cachedReplay.frames.length} overlay keyframes)` : 'Streaming live simulated frames via WebSocket (click Pre-analyze above for full-FPS Range replay)'}
               </div>
             </div>
-            <span class="cw-badge ${cachedReplay ? 'badge-ok' : 'badge-warn'}">${cachedReplay ? 'Range + Synced Cache' : 'Live WS Simulation'}</span>
+            <span class="cw-badge ${cachedReplay ? 'badge-ok' : 'badge-warn'}">${replayMode && cachedReplay ? 'Replay Mode (Cached Only)' : cachedReplay ? 'Range + Synced Cache' : 'Live WS Simulation'}</span>
           </div>
 
           <div class="cam-stage">
@@ -537,7 +655,11 @@ export async function mountDemo(container, sharedState) {
       return unbindSync;
     }
 
-    // Fallback: live simulated WebSocket stream when not pre-analyzed yet
+    // Fallback: live simulated WebSocket stream when not pre-analyzed yet (disabled in Replay Mode)
+    if (replayMode) {
+      metricsCard.innerHTML = '<span class="cw-badge badge-warn">REPLAY MODE</span><div style="margin-top:8px;font-size:0.82rem;color:var(--text-secondary);">Offline Replay Mode is enabled, but no cached overlay exists yet. Click <strong>Pre-analyze footage</strong> above.</div>';
+      return () => { };
+    }
     const camObj = isGate ? demoStatus?.gate_camera : demoStatus?.hall_camera;
     if (!camObj) {
       metricsCard.innerHTML = 'No camera registered. Click <strong>Load demo footage</strong> above.';
@@ -762,8 +884,30 @@ export async function mountDemo(container, sharedState) {
     return () => { };
   }
 
+  function onDemoKeyDown(e) {
+    const tag = (e.target?.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (e.key === 'ArrowRight' || e.key === 'n' || e.key === 'N') {
+      if (activeStep < STEPS.length) { playBothActive = false; activeStep += 1; renderFrame(); }
+    } else if (e.key === 'ArrowLeft' || e.key === 'p' || e.key === 'P') {
+      if (activeStep > 1) { playBothActive = false; activeStep -= 1; renderFrame(); }
+    } else if (e.code === 'Space') {
+      const vids = Array.from(document.querySelectorAll('#demoStepBody video'));
+      if (vids.length) {
+        e.preventDefault();
+        const shouldPlay = vids.some((v) => v.paused);
+        vids.forEach((v) => (shouldPlay ? v.play().catch(() => {}) : v.pause()));
+      }
+    } else if (e.key === '1' || e.key === '2' || e.key === '4') {
+      const spd = parseInt(e.key, 10);
+      document.querySelectorAll('#demoStepBody video').forEach((v) => { v.playbackRate = spd; });
+    }
+  }
+  window.addEventListener('keydown', onDemoKeyDown);
+
   renderFrame();
   return () => {
+    window.removeEventListener('keydown', onDemoKeyDown);
     if (pollTimer) clearInterval(pollTimer);
     if (cleanupStep) {
       try { cleanupStep(); } catch { }
