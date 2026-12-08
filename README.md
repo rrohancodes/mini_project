@@ -38,9 +38,17 @@
 | :---: | :---: | :---: |
 | ![Landing](docs/images/landing.png) | ![Dashboard](docs/images/dashboard.png) | ![Gate Display](docs/images/gate_display.png) |
 
-| Guided Demo (`Play Both` Gate + Hall) | Appearance Person Search (`Jump to timestamp`) |
+| Stage 1: Live Webcam & Fall Alert | Stage 2A: Gate Counting (`Hall Base + IN − OUT`) | Stage 2B: Hall Density & Speed (`bh/s`) |
+| :---: | :---: | :---: |
+| ![Stage 1 Live Fall](docs/images/stage1_live_fall.jpg) | ![Stage 2 Gate Counting](docs/images/stage2_gate_counting.jpg) | ![Stage 3 Hall Density](docs/images/stage3_hall_density.jpg) |
+
+| Stage 4: Appearance Person Search | Stage 5: Alerts & Venue Summary | Analytics (`#analytics` + Capacity Line) |
+| :---: | :---: | :---: |
+| ![Stage 4 Person Search](docs/images/stage4_person_search.jpg) | ![Stage 5 Alerts Summary](docs/images/stage5_alerts_summary.jpg) | ![Analytics Reports](docs/images/analytics_reports.jpg) |
+
+| Live Dashboard & Venue Control | Read-Only Entrance Display (`/gate-display`) |
 | :---: | :---: |
-| ![Demo](docs/images/demo.png) | ![Search](docs/images/search.png) |
+| ![Dashboard](docs/images/dashboard.png) | ![Gate Display](docs/images/gate_display.png) |
 
 ---
 
